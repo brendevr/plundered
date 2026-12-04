@@ -12,7 +12,6 @@ use crate::tools::ToolPaths;
 const DOWNLOAD_WORKER_COUNT: usize = 4;
 const DECODE_WORKER_COUNT: usize = 2;
 const ROW_THUMBNAIL_HEIGHT: u32 = 96;
-const MAX_DOWNLOAD_ATTEMPTS: usize = 4;
 const SOURCE_WAIT_LIMIT: Duration = Duration::from_secs(300);
 const MINIMUM_REASONABLE_WIDTH: u32 = 640;
 const KNOWN_THUMBNAIL_PATHS: [&str; 4] = [
@@ -320,37 +319,62 @@ fn download_best(
     video_id: &str,
     fetch_urls: &[String],
 ) -> Option<NormalizedImage> {
-    if let Some(image) = download_first(agent, &known_thumbnail_urls(video_id), true) {
+    let mut attempted = Vec::new();
+    let mut fallback = None;
+    let known_urls = known_thumbnail_urls(video_id);
+    if let Some(image) = download_first(agent, &known_urls, &mut attempted, &mut fallback) {
         return Some(image);
     }
     let video_url = format!("https://www.youtube.com/watch?v={video_id}");
-    if let Ok(fetched) = crate::ytdlp::fetch(tools, &video_url) {
+    if let Ok(fetched) = crate::ytdlp::fetch(tools, &video_url, |_, _| {}) {
         let video_urls = fetched
             .entries
             .into_iter()
             .next()
             .map(|entry| entry.thumbnail_urls)
             .unwrap_or_default();
-        if let Some(image) = download_first(agent, &video_urls, true) {
+        if let Some(image) = download_first(agent, &video_urls, &mut attempted, &mut fallback) {
             return Some(image);
         }
     }
-    download_first(agent, fetch_urls, false)
+    if let Some(image) = download_first(agent, fetch_urls, &mut attempted, &mut fallback) {
+        return Some(image);
+    }
+    fallback.and_then(|image| normalize_fetched(image).ok())
 }
 
 fn download_first(
     agent: &ureq::Agent,
     urls: &[String],
-    require_reasonable: bool,
+    attempted: &mut Vec<String>,
+    fallback: &mut Option<image::DynamicImage>,
 ) -> Option<NormalizedImage> {
-    urls.iter().take(MAX_DOWNLOAD_ATTEMPTS).find_map(|url| {
-        let bytes = crate::net::get_bytes(agent, url, |_| {}).ok()?;
-        let image = image::load_from_memory(&bytes).ok()?;
-        if require_reasonable && !is_reasonable_resolution(image.width()) {
+    for url in urls {
+        if attempted.contains(url) {
+            continue;
+        }
+        attempted.push(url.clone());
+        let Some(image) = crate::net::get_bytes(agent, url, |_| {})
+            .ok()
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+        else {
+            continue;
+        };
+        if is_reasonable_resolution(image.width()) {
+            if let Ok(normalized) = normalize_fetched(image) {
+                return Some(normalized);
+            }
+        } else {
+            if fallback
+                .as_ref()
+                .is_none_or(|existing| existing.width() < image.width())
+            {
+                *fallback = Some(image);
+            }
             return None;
         }
-        normalize_fetched(image).ok()
-    })
+    }
+    None
 }
 
 fn is_reasonable_resolution(width: u32) -> bool {

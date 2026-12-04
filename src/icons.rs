@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 
 use eframe::egui::{self, Color32, Vec2};
 
-const APP_LOGO_SVG: &[u8] = include_bytes!("../icon.svg");
+const APP_LOGO_SVG: &[u8] = include_bytes!("../assets/icon.svg");
 const SHADOW_SIGMA_FRACTION: f32 = 0.035;
 const SHADOW_PADDING_SIGMAS: f32 = 3.0;
 

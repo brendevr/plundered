@@ -29,6 +29,9 @@ use crate::ytdlp::{self, DownloadJob, Fetched, Saved};
 const SUCCESS_GREEN: Color32 = Color32::from_rgb(0x2e, 0xb8, 0x4b);
 const ERROR_RED: Color32 = Color32::from_rgb(0xe0, 0x40, 0x40);
 const DOWNLOAD_CONSOLE_HEIGHT: f32 = 220.0;
+const FULL_CONSOLE_WIDTH: f32 = 380.0;
+const FULL_CONSOLE_MINIMUM_WIDTH: f32 = 220.0;
+const FULL_CONSOLE_MARGIN: i8 = 8;
 const LARGE_CONTROL_SCALE: f32 = 1.25;
 const THUMBNAIL_HOVER_GROWTH: f32 = 0.1;
 const ROW_THUMBNAIL_HEIGHT: f32 = 45.0;
@@ -49,12 +52,12 @@ const VIEWER_HEIGHT_FRACTION: f32 = 0.6;
 const HOME_LOGO_SIZE: f32 = 256.0;
 const CONTENT_WIDTH_FRACTION: f32 = 0.865;
 const MODAL_SCALE: f32 = 1.0625;
-const FETCH_PROGRESS_HEIGHT: f32 = 6.0;
-const UNKNOWN_ARTIST: &str = "Unknown Artist";
-const DOWNLOADED_ART_NOTICE: &str =
 const MODAL_WIDGET_SCALE: f32 = 1.15;
 const EDITOR_CONTROL_SCALE: f32 = LARGE_CONTROL_SCALE * MODAL_WIDGET_SCALE;
 const HOME_ADD_MUSIC_SCALE: f32 = 1.2;
+const FETCH_PROGRESS_HEIGHT: f32 = 6.0;
+const UNKNOWN_ARTIST: &str = "Unknown Artist";
+const DOWNLOADED_ART_NOTICE: &str =
     "Album art for this song is no longer editable because the song has been downloaded.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +90,16 @@ enum AfterOnline {
 struct NoInternet {
     checking: Option<Receiver<bool>>,
     after: AfterOnline,
+}
+
+fn log_dependency(
+    job_log: &mut Vec<(LogKind, String)>,
+    full_log: &mut ConsoleLog,
+    kind: LogKind,
+    text: String,
+) {
+    full_log.push(kind, text.clone());
+    job_log.push((kind, text));
 }
 
 struct DependencyJob {
@@ -271,6 +284,10 @@ pub struct PlunderedApp {
     download_log_sender: Sender<(LogKind, String)>,
     download_log_receiver: Receiver<(LogKind, String)>,
     download_console_open: bool,
+    full_log: ConsoleLog,
+    fetch_log_sender: Sender<(LogKind, String)>,
+    fetch_log_receiver: Receiver<(LogKind, String)>,
+    full_console_open: bool,
     bulk_actions_height: f32,
     page_switcher_width: f32,
     viewer: Option<Viewer>,
@@ -342,23 +359,6 @@ fn modal_frame(style: &egui::Style) -> egui::Frame {
     frame
 }
 
-fn show_modal(context: &egui::Context, name: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Modal::new(Id::unique(name))
-        .frame(modal_frame(&context.global_style()))
-        .show(context, |ui| {
-            enlarge_everything(ui.style_mut(), MODAL_SCALE);
-            add_contents(ui);
-        });
-}
-
-fn spawn_online_check() -> Receiver<bool> {
-    let (sender, receiver) = channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(crate::net::is_online());
-    });
-    receiver
-}
-
 fn modal_widget_points(points: f32) -> f32 {
     modal_points(points) * MODAL_WIDGET_SCALE
 }
@@ -372,18 +372,36 @@ fn enlarge_modal_widgets(style: &mut egui::Style) {
     spacing.combo_width *= MODAL_WIDGET_SCALE;
 }
 
+fn show_modal(context: &egui::Context, name: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Modal::new(Id::unique(name))
+        .frame(modal_frame(&context.global_style()))
+        .show(context, |ui| {
+            enlarge_everything(ui.style_mut(), MODAL_SCALE);
+            enlarge_modal_widgets(ui.style_mut());
+            add_contents(ui);
+        });
+}
+
+fn spawn_online_check() -> Receiver<bool> {
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(crate::net::is_online());
+    });
+    receiver
+}
+
 impl PlunderedApp {
     pub fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&creation_context.egui_ctx);
         let settings = Settings::load();
         creation_context
-            enlarge_modal_widgets(ui.style_mut());
             .egui_ctx
             .set_theme(settings.color_scheme.theme_preference());
         creation_context
             .egui_ctx
             .all_styles_mut(apply_spacing_scale);
         let (download_log_sender, download_log_receiver) = channel();
+        let (fetch_log_sender, fetch_log_receiver) = channel();
         Self {
             settings,
             tools: tools::tool_paths(),
@@ -407,6 +425,10 @@ impl PlunderedApp {
             download_log_sender,
             download_log_receiver,
             download_console_open: false,
+            full_log: ConsoleLog::unlimited(),
+            fetch_log_sender,
+            fetch_log_receiver,
+            full_console_open: false,
             bulk_actions_height: 0.0,
             page_switcher_width: 0.0,
             viewer: None,
@@ -452,11 +474,16 @@ impl PlunderedApp {
             .is_some_and(|prompt| prompt.fetching.is_some() || prompt.awaiting_thumbnails.is_some())
     }
 
+    fn log_download(&mut self, kind: LogKind, text: String) {
+        self.full_log.push(kind, text.clone());
+        self.download_log.push(kind, text);
+    }
+
     fn stop_download(&mut self) {
         if let Some(download) = self.download.take() {
             download.process_slot.stop();
             if let Err(error) = files::remove_directory(&download.work_directory) {
-                self.download_log.push(LogKind::Error, error);
+                self.log_download(LogKind::Error, error);
             }
         }
     }
@@ -530,10 +557,12 @@ impl PlunderedApp {
             if children_running {
                 if !job.waiting_logged {
                     job.waiting_logged = true;
-                    job.log.push((
+                    log_dependency(
+                        &mut job.log,
+                        &mut self.full_log,
                         LogKind::Dim,
                         "Waiting for the current download to finish...".into(),
-                    ));
+                    );
                 }
                 return;
             }
@@ -550,7 +579,9 @@ impl PlunderedApp {
             while let Ok(message) = receiver.try_recv() {
                 match message {
                     DependencyMessage::Show => job.visible = true,
-                    DependencyMessage::Log(kind, text) => job.log.push((kind, text)),
+                    DependencyMessage::Log(kind, text) => {
+                        log_dependency(&mut job.log, &mut self.full_log, kind, text)
+                    }
                     DependencyMessage::Progress(progress) => job.progress = progress,
                     DependencyMessage::Done(result) => done = Some(result),
                 }
@@ -565,7 +596,12 @@ impl PlunderedApp {
             }
             Some(Err(error)) => {
                 job.receiver = None;
-                job.log.push((LogKind::Error, error.clone()));
+                log_dependency(
+                    &mut job.log,
+                    &mut self.full_log,
+                    LogKind::Error,
+                    error.clone(),
+                );
                 job.failed = Some(error);
                 job.failure_check = Some(spawn_online_check());
             }
@@ -592,6 +628,9 @@ impl PlunderedApp {
     }
 
     fn poll_fetch(&mut self) {
+        while let Ok((kind, line)) = self.fetch_log_receiver.try_recv() {
+            self.full_log.push(kind, line);
+        }
         let can_start = self.tools_ready && self.dependency_job.is_none();
         let tools = self.tools.clone();
         let Some(prompt) = &mut self.add_prompt else {
@@ -623,9 +662,15 @@ impl PlunderedApp {
 
         if can_start && prompt.fetching.is_none() {
             if let Some(url) = prompt.pending.take() {
+                self.full_log
+                    .push(LogKind::Info, format!("Fetching {url}..."));
                 let (sender, receiver) = channel();
+                let log = self.fetch_log_sender.clone();
                 std::thread::spawn(move || {
-                    let _ = sender.send(ytdlp::fetch(&tools, &url));
+                    let result = ytdlp::fetch(&tools, &url, |kind, line| {
+                        let _ = log.send((kind, line));
+                    });
+                    let _ = sender.send(result);
                 });
                 prompt.fetching = Some(receiver);
             }
@@ -635,15 +680,25 @@ impl PlunderedApp {
             return;
         };
         prompt.fetching = None;
+        while let Ok((kind, line)) = self.fetch_log_receiver.try_recv() {
+            self.full_log.push(kind, line);
+        }
         match result {
             Ok(fetched) => {
+                let count = fetched.entries.len();
+                let songs = if count == 1 { "song" } else { "songs" };
+                self.full_log
+                    .push(LogKind::Ok, format!("Fetched {count} {songs}."));
                 for entry in &fetched.entries {
                     self.thumbnails
                         .prefetch(&entry.video_id, &entry.thumbnail_urls, &self.tools);
                 }
                 prompt.awaiting_thumbnails = Some(fetched);
             }
-            Err(error) => prompt.error = Some(format!("Couldn't fetch this URL. {error}")),
+            Err(error) => {
+                self.full_log.push(LogKind::Error, error.clone());
+                prompt.error = Some(format!("Couldn't fetch this URL. {error}"));
+            }
         }
     }
 
@@ -656,10 +711,6 @@ impl PlunderedApp {
         let work_directory = destination_directory.join(format!(".plundered-{}", song.video_id));
         let process_slot = Arc::new(ProcessSlot::default());
         let (sender, receiver) = channel();
-        self.download_log.push(
-            LogKind::Ok,
-            format!("Downloading \"{}\"...", song.info.title),
-        );
         let job = DownloadJob {
             video_id: song.video_id.clone(),
             work_directory: work_directory.clone(),
@@ -677,6 +728,8 @@ impl PlunderedApp {
                 let _ = sender.send(ytdlp::download(&tools, &job, &process_slot, log));
             });
         }
+        let title = self.library.songs[index].info.title.clone();
+        self.log_download(LogKind::Ok, format!("Downloading \"{title}\"..."));
         self.download = Some(ActiveDownload {
             receiver,
             process_slot,
@@ -687,7 +740,7 @@ impl PlunderedApp {
 
     fn poll_download(&mut self) {
         while let Ok((kind, line)) = self.download_log_receiver.try_recv() {
-            self.download_log.push(kind, line);
+            self.log_download(kind, line);
         }
         if let Some(download) = &self.download {
             if let Ok(result) = download.receiver.try_recv() {
@@ -695,16 +748,15 @@ impl PlunderedApp {
                 let finished = result
                     .and_then(|saved| self.place_file(&download.destination_directory, saved));
                 if let Err(error) = files::remove_directory(&download.work_directory) {
-                    self.download_log.push(LogKind::Error, error);
+                    self.log_download(LogKind::Error, error);
                 }
                 match finished {
                     Ok(path) => {
-                        self.download_log
-                            .push(LogKind::Ok, format!("Saved {}", path.display()));
+                        self.log_download(LogKind::Ok, format!("Saved {}", path.display()));
                         self.library.finish_current(path);
                     }
                     Err(error) => {
-                        self.download_log.push(LogKind::Error, error);
+                        self.log_download(LogKind::Error, error);
                         self.download_failure_check = Some(spawn_online_check());
                     }
                 }
@@ -742,6 +794,7 @@ impl PlunderedApp {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().style(menu_bar_style).ui(ui, |ui| {
             ui.menu_button("File", |ui| {
+                menu_item_style(ui.style_mut());
                 if ui.button("Preferences").clicked() {
                     self.preferences = Some(PreferencesForm {
                         color_scheme: self.settings.color_scheme,
@@ -751,6 +804,14 @@ impl PlunderedApp {
                 }
                 if ui.button("Update").clicked() && self.dependency_job.is_none() {
                     self.dependency_job = Some(DependencyJob::new(true, true));
+                }
+                let console_label = if self.full_console_open {
+                    "Hide Console"
+                } else {
+                    "Show Console"
+                };
+                if ui.button(console_label).clicked() {
+                    self.full_console_open = !self.full_console_open;
                 }
             });
         });
@@ -794,7 +855,6 @@ impl PlunderedApp {
             let shadow = self.icons.logo_shadow(ui.ctx(), HOME_LOGO_SIZE);
             let shadow_alpha = if ui.visuals().dark_mode { 190 } else { 60 };
             let shadow_rect = egui::Rect::from_center_size(
-                menu_item_style(ui.style_mut());
                 logo_rect.center() + egui::vec2(0.0, HOME_LOGO_SIZE * 0.025),
                 shadow.size().unwrap_or(logo_rect.size()),
             );
@@ -1600,7 +1660,12 @@ impl PlunderedApp {
         if retry {
             job.failed = None;
             job.progress = 0.0;
-            job.log.push((LogKind::Info, "Retrying...".into()));
+            log_dependency(
+                &mut job.log,
+                &mut self.full_log,
+                LogKind::Info,
+                "Retrying...".into(),
+            );
         }
         if close {
             self.dependency_job = None;
@@ -2043,6 +2108,20 @@ impl eframe::App for PlunderedApp {
         egui::Panel::top("menu_bar")
             .frame(edge_frame)
             .show(ui, |ui| self.menu_bar(ui));
+        if self.full_console_open {
+            egui::Panel::left("full_console")
+                .frame(
+                    egui::Frame::side_top_panel(&style)
+                        .inner_margin(spaced_margin(FULL_CONSOLE_MARGIN)),
+                )
+                .resizable(true)
+                .default_size(FULL_CONSOLE_WIDTH)
+                .min_size(FULL_CONSOLE_MINIMUM_WIDTH)
+                .show(ui, |ui| {
+                    let height = ui.available_height() - 2.0 * spaced(console::INNER_MARGIN);
+                    console::show(ui, self.full_log.lines(), ConsoleHeight::Exactly(height));
+                });
+        }
         egui::Panel::top("top_bar")
             .frame(edge_frame)
             .show(ui, |ui| {

@@ -35,24 +35,62 @@ pub struct Fetched {
     pub entries: Vec<Entry>,
 }
 
-pub fn fetch(tools: &ToolPaths, url: &str) -> Result<Fetched, String> {
+pub fn fetch(
+    tools: &ToolPaths,
+    url: &str,
+    on_line: impl FnMut(LogKind, String) + Send,
+) -> Result<Fetched, String> {
     let mut command = base_command(tools);
     command
+        .arg("--verbose")
         .arg("--flat-playlist")
         .arg("-J")
         .arg("--")
         .arg(url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = TrackedChild::spawn(&mut command)
-        .and_then(TrackedChild::wait_with_output)
+    let mut child = TrackedChild::spawn(&mut command)
         .map_err(|error| format!("Could not run yt-dlp: {error}"))?;
-    match serde_json::from_slice::<Value>(&output.stdout) {
-        Ok(json) => Ok(parse_info(&json)),
-        Err(_) if !output.status.success() => {
-            Err(last_error_line(&String::from_utf8_lossy(&output.stderr)))
+    let stdout = child.child_mut().stdout.take();
+    let stderr = child.child_mut().stderr.take();
+    let (stdout_bytes, stderr_text) = std::thread::scope(|scope| {
+        let stderr_thread = scope.spawn(move || {
+            let mut on_line = on_line;
+            let mut text = String::new();
+            if let Some(stderr) = stderr {
+                read_lines(stderr, |line| {
+                    text.push_str(&line);
+                    text.push('\n');
+                    if let Some(kind) = fetch_line_kind(&line) {
+                        on_line(kind, line);
+                    }
+                });
+            }
+            text
+        });
+        let mut bytes = Vec::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_end(&mut bytes);
         }
+        (bytes, stderr_thread.join().unwrap_or_default())
+    });
+    let status = child
+        .wait()
+        .map_err(|error| format!("Could not run yt-dlp: {error}"))?;
+    match serde_json::from_slice::<Value>(&stdout_bytes) {
+        Ok(json) => Ok(parse_info(&json)),
+        Err(_) if !status.success() => Err(last_error_line(&stderr_text)),
         Err(error) => Err(format!("Could not read yt-dlp output: {error}")),
+    }
+}
+
+fn fetch_line_kind(line: &str) -> Option<LogKind> {
+    if line.starts_with("ERROR") {
+        Some(LogKind::Error)
+    } else if line.starts_with("[debug]") || line.starts_with(char::is_whitespace) {
+        None
+    } else {
+        Some(LogKind::Dim)
     }
 }
 

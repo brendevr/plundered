@@ -4,13 +4,30 @@ use crate::style::spaced;
 use crate::tools::LogKind;
 
 const MAX_LINES: usize = 1000;
+pub const INNER_MARGIN: f32 = 8.0;
 
-#[derive(Default)]
 pub struct ConsoleLog {
     lines: Vec<(LogKind, String)>,
+    limit: Option<usize>,
+}
+
+impl Default for ConsoleLog {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            limit: Some(MAX_LINES),
+        }
+    }
 }
 
 impl ConsoleLog {
+    pub fn unlimited() -> Self {
+        Self {
+            lines: Vec::new(),
+            limit: None,
+        }
+    }
+
     pub fn push(&mut self, kind: LogKind, text: String) {
         let replaces_previous = is_progress_line(&text)
             && self
@@ -21,8 +38,8 @@ impl ConsoleLog {
             self.lines.pop();
         }
         self.lines.push((kind, text));
-        if self.lines.len() > MAX_LINES {
-            let excess = self.lines.len() - MAX_LINES;
+        if let Some(limit) = self.limit.filter(|limit| self.lines.len() > *limit) {
+            let excess = self.lines.len() - limit;
             self.lines.drain(..excess);
         }
     }
@@ -84,9 +101,9 @@ pub fn show(ui: &mut egui::Ui, lines: &[(LogKind, String)], height: ConsoleHeigh
         ConsoleHeight::Exactly(height) => (height, false),
     };
     egui::Frame::new()
-        .fill(Color32::from_rgb(0x1e, 0x1f, 0x29))
+        .fill(Color32::from_rgb(0x23, 0x26, 0x27))
         .corner_radius(6.0)
-        .inner_margin(spaced(8.0))
+        .inner_margin(spaced(INNER_MARGIN))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(max_height)
@@ -97,15 +114,15 @@ pub fn show(ui: &mut egui::Ui, lines: &[(LogKind, String)], height: ConsoleHeigh
                         ui.label(
                             RichText::new("$")
                                 .monospace()
-                                .color(Color32::from_rgb(0x9a, 0xa0, 0xb0)),
+                                .color(Color32::from_rgb(0x7f, 0x8c, 0x8d)),
                         );
                     }
                     for (kind, line) in lines {
                         let color = match kind {
-                            LogKind::Info => Color32::from_rgb(0xe6, 0xe6, 0xf0),
-                            LogKind::Ok => Color32::from_rgb(0x7e, 0xe7, 0x87),
-                            LogKind::Dim => Color32::from_rgb(0x8b, 0xc8, 0xf5),
-                            LogKind::Error => Color32::from_rgb(0xff, 0x7a, 0x7a),
+                            LogKind::Info => Color32::from_rgb(0xfc, 0xfc, 0xfc),
+                            LogKind::Ok => Color32::from_rgb(0x1c, 0xdc, 0x9a),
+                            LogKind::Dim => Color32::from_rgb(0x3d, 0xae, 0xe9),
+                            LogKind::Error => Color32::from_rgb(0xed, 0x15, 0x15),
                         };
                         ui.label(RichText::new(line).monospace().color(color));
                     }

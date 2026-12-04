@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::io::Read;
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,11 +49,6 @@ impl TrackedChild {
 
     pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
         self.child.wait()
-    }
-
-    pub fn wait_with_output(self) -> std::io::Result<Output> {
-        let Self { child, .. } = self;
-        child.wait_with_output()
     }
 }
 
