@@ -27,6 +27,7 @@ pub struct Entry {
     pub video_id: String,
     pub title: String,
     pub artist: Option<String>,
+    pub thumbnail_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

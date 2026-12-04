@@ -1,14 +1,16 @@
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Align, Align2, Color32, Id, Layout, RichText};
 
 use crate::console::{self, ConsoleHeight, ConsoleLog};
+use crate::files;
 use crate::icons::{Icon, Icons};
 use crate::library::{Filter, Library, SongState, progress_text};
+use crate::opener;
+use crate::process::ProcessSlot;
 use crate::sanitize::{sanitize_name, song_stem, unique_path};
 use crate::settings::Settings;
 use crate::style::{
@@ -18,15 +20,16 @@ use crate::style::{
 use crate::thumbnails::{Thumbnails, center_square_uv};
 use crate::tools::{self, DependencyMessage, LogKind, ToolPaths};
 use crate::urlclean::{CleanUrl, clean_url};
-use crate::ytdlp::{self, Downloaded, Fetched};
+use crate::ytdlp::{self, DownloadJob, Downloaded, Fetched};
 
 const SUCCESS_GREEN: Color32 = Color32::from_rgb(0x2e, 0xb8, 0x4b);
 const ERROR_RED: Color32 = Color32::from_rgb(0xe0, 0x40, 0x40);
-const WINDOW_STORAGE_KEY: &str = "window";
 const DOWNLOAD_CONSOLE_HEIGHT: f32 = 220.0;
 const LARGE_CONTROL_SCALE: f32 = 1.25;
 const THUMBNAIL_HOVER_GROWTH: f32 = 0.1;
 const VIEWER_HEIGHT_FRACTION: f32 = 0.6;
+const HOME_LOGO_SIZE: f32 = 256.0;
+const CONTENT_WIDTH_FRACTION: f32 = 0.865;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -109,7 +112,7 @@ struct PreferencesForm {
 
 struct ActiveDownload {
     receiver: Receiver<Result<Downloaded, String>>,
-    child: Arc<Mutex<Option<Child>>>,
+    process_slot: Arc<ProcessSlot>,
     work_directory: PathBuf,
     destination_directory: PathBuf,
 }
@@ -142,10 +145,6 @@ pub struct PlunderedApp {
     bulk_actions_height: f32,
     page_switcher_width: f32,
     viewer: Option<usize>,
-
-    minimized: bool,
-    unminimized_window_settings: Option<String>,
-
     system_theme_receiver: Option<Receiver<egui::Theme>>,
     system_theme: Option<egui::Theme>,
 }
@@ -166,6 +165,15 @@ fn watch_system_theme(_context: &egui::Context) -> Option<Receiver<egui::Theme>>
     None
 }
 
+fn inset_content(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let window_width = ui.ctx().content_rect().width();
+    let side_inset = window_width * (1.0 - CONTENT_WIDTH_FRACTION) / 2.0;
+    let available = ui.max_rect();
+    let inset = side_inset.min((available.width() - 1.0).max(0.0) / 2.0);
+    let content_rect = available.shrink2(egui::vec2(inset, 0.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), add_contents);
+}
+
 fn spawn_online_check() -> Receiver<bool> {
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
@@ -176,9 +184,7 @@ fn spawn_online_check() -> Receiver<bool> {
 
 impl PlunderedApp {
     pub fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
-        let unminimized_window_settings = creation_context
-            .storage
-            .and_then(|storage| storage.get_string(WINDOW_STORAGE_KEY));
+        crate::fonts::install(&creation_context.egui_ctx);
         creation_context
             .egui_ctx
             .set_theme(egui::ThemePreference::System);
@@ -212,24 +218,13 @@ impl PlunderedApp {
             bulk_actions_height: 0.0,
             page_switcher_width: 0.0,
             viewer: None,
-            minimized: false,
-            unminimized_window_settings,
             system_theme_receiver: watch_system_theme(&creation_context.egui_ctx),
             system_theme: None,
         }
     }
 
     fn tools_exist(&self) -> bool {
-        self.tools.yt_dlp.is_file()
-            && self.tools.deno.is_file()
-            && self
-                .tools
-                .ffmpeg_directory
-                .as_ref()
-                .is_none_or(|directory| {
-                    directory.join(tools::executable_name("ffmpeg")).is_file()
-                        && directory.join(tools::executable_name("ffprobe")).is_file()
-                })
+        self.tools.all_exist()
     }
 
     fn show_no_internet(&mut self, after: AfterOnline) {
@@ -247,11 +242,10 @@ impl PlunderedApp {
 
     fn stop_download(&mut self) {
         if let Some(download) = self.download.take() {
-            if let Some(mut child) = download.child.lock().unwrap().take() {
-                let _ = child.kill();
-                let _ = child.wait();
+            download.process_slot.stop();
+            if let Err(error) = files::remove_directory(&download.work_directory) {
+                self.download_log.push(LogKind::Error, error);
             }
-            remove_directory_retrying(&download.work_directory);
         }
     }
 
@@ -410,7 +404,8 @@ impl PlunderedApp {
             Ok(fetched) => {
                 let crop = prompt.crop;
                 for entry in &fetched.entries {
-                    self.thumbnails.prefetch(&entry.video_id);
+                    self.thumbnails
+                        .prefetch(&entry.video_id, &entry.thumbnail_urls);
                 }
                 self.library.add(&fetched.playlist, fetched.entries, crop);
                 self.add_prompt = None;
@@ -427,31 +422,27 @@ impl PlunderedApp {
             .download_folder
             .join(sanitize_name(&song.playlist));
         let work_directory = destination_directory.join(format!(".plundered-{}", song.video_id));
-        let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let process_slot = Arc::new(ProcessSlot::default());
         let (sender, receiver) = channel();
         self.download_log
             .push(LogKind::Ok, format!("Downloading \"{}\"...", song.title));
+        let job = DownloadJob {
+            video_id: song.video_id.clone(),
+            work_directory: work_directory.clone(),
+            crop: song.crop,
+            thumbnail: self.thumbnails.source(&song.video_id),
+        };
         {
             let tools = self.tools.clone();
-            let video_id = song.video_id.clone();
-            let crop = song.crop;
-            let work_directory = work_directory.clone();
-            let child = Arc::clone(&child);
+            let process_slot = Arc::clone(&process_slot);
             let log = self.download_log_sender.clone();
             std::thread::spawn(move || {
-                let _ = sender.send(ytdlp::download(
-                    &tools,
-                    &video_id,
-                    &work_directory,
-                    crop,
-                    &child,
-                    log,
-                ));
+                let _ = sender.send(ytdlp::download(&tools, &job, &process_slot, log));
             });
         }
         self.download = Some(ActiveDownload {
             receiver,
-            child,
+            process_slot,
             work_directory,
             destination_directory,
         });
@@ -467,7 +458,9 @@ impl PlunderedApp {
                 let finished = result.and_then(|downloaded| {
                     self.place_file(&download.destination_directory, downloaded)
                 });
-                remove_directory_retrying(&download.work_directory);
+                if let Err(error) = files::remove_directory(&download.work_directory) {
+                    self.download_log.push(LogKind::Error, error);
+                }
                 match finished {
                     Ok(path) => {
                         self.download_log
@@ -504,14 +497,14 @@ impl PlunderedApp {
     ) -> Result<PathBuf, String> {
         let index = self.library.current().ok_or("no current song")?;
         let song = &mut self.library.songs[index];
+        song.artist = downloaded.artist();
         if let Some(title) = downloaded.title {
             song.title = title;
         }
-        song.artist = downloaded.artist;
         let source = downloaded.filepath.ok_or("no file")?;
         let stem = song_stem(&song.title, song.artist.as_deref());
         let target = unique_path(destination_directory, &stem, "opus");
-        std::fs::rename(&source, &target).map_err(|error| error.to_string())?;
+        files::rename(&source, &target)?;
         Ok(target)
     }
 
@@ -561,11 +554,23 @@ impl PlunderedApp {
     }
 
     fn home_page(&mut self, ui: &mut egui::Ui) {
-        let content_height = 272.0;
+        let content_height = 400.0;
         ui.add_space(((ui.available_height() - content_height) / 2.0).max(0.0));
         ui.vertical_centered(|ui| {
-            let logo = self.icons.logo(ui.ctx(), 128.0);
-            ui.add(logo);
+            let (logo_rect, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(HOME_LOGO_SIZE), egui::Sense::hover());
+            let shadow = self.icons.logo_shadow(ui.ctx(), HOME_LOGO_SIZE);
+            let shadow_alpha = if ui.visuals().dark_mode { 190 } else { 60 };
+            let shadow_rect = egui::Rect::from_center_size(
+                logo_rect.center() + egui::vec2(0.0, HOME_LOGO_SIZE * 0.025),
+                shadow.size().unwrap_or(logo_rect.size()),
+            );
+            shadow
+                .tint(Color32::from_black_alpha(shadow_alpha))
+                .paint_at(ui, shadow_rect);
+            self.icons
+                .logo(ui.ctx(), HOME_LOGO_SIZE)
+                .paint_at(ui, logo_rect);
             ui.add_space(spaced(16.0));
             ui.label(RichText::new("Download Music").size(28.0).strong());
             ui.add_space(spaced(4.0));
@@ -575,7 +580,13 @@ impl PlunderedApp {
                     .weak(),
             );
             ui.add_space(spaced(16.0));
-            if ui.button(RichText::new("Add Music").size(16.0)).clicked() {
+            let clicked = ui
+                .scope(|ui| {
+                    enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
+                    ui.button("Add Music").clicked()
+                })
+                .inner;
+            if clicked {
                 self.add_prompt = Some(AddPrompt::new());
             }
         });
@@ -611,6 +622,7 @@ impl PlunderedApp {
         }
 
         let mut retry: Option<usize> = None;
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -671,7 +683,7 @@ impl PlunderedApp {
                                 let play_button = egui::Button::image(play_icon)
                                     .image_tint_follows_text_color(true);
                                 if ui.add(play_button).on_hover_text("Play").clicked() {
-                                    open_file(path);
+                                    opener::open_with_default_app(path);
                                 }
                             }
                             SongState::Failed => {
@@ -842,7 +854,7 @@ impl PlunderedApp {
                     .show(ui, |ui| {
                         enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
                         ui.horizontal(|ui| {
-                            let retry_all = egui::Button::new("Retry All");
+                            let retry_all = egui::Button::new("Retry Failed");
                             if ui
                                 .add_enabled(self.library.can_retry_all(), retry_all)
                                 .clicked()
@@ -1214,33 +1226,8 @@ fn to_groups(groups: Vec<(String, Vec<usize>)>) -> Vec<(Option<String>, Vec<usiz
         .collect()
 }
 
-fn open_file(path: &Path) {
-    #[cfg(windows)]
-    let spawned = std::process::Command::new("explorer").arg(path).spawn();
-    #[cfg(not(windows))]
-    let spawned = std::process::Command::new("xdg-open").arg(path).spawn();
-    if let Ok(mut child) = spawned {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
-}
-
-fn remove_directory_retrying(directory: &Path) {
-    for _ in 0..10 {
-        if !directory.exists() || std::fs::remove_dir_all(directory).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 impl eframe::App for PlunderedApp {
     fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(minimized) = context.input(|input| input.viewport().minimized) {
-            self.minimized = minimized;
-        }
-
         if context.input(|input| input.viewport().close_requested())
             && self.download.is_some()
             && !self.allow_close
@@ -1277,14 +1264,16 @@ impl eframe::App for PlunderedApp {
         egui::Panel::top("top_bar")
             .frame(edge_frame)
             .show(ui, |ui| {
-                ui.add_space(spaced(4.0));
-                self.top_bar(ui);
-                ui.add_space(spaced(4.0));
+                inset_content(ui, |ui| {
+                    ui.add_space(spaced(4.0));
+                    self.top_bar(ui);
+                    ui.add_space(spaced(4.0));
+                });
             });
         let content_bottom = if self.library.queue_active() {
             egui::Panel::bottom("download_status")
                 .frame(edge_frame)
-                .show(ui, |ui| self.download_status(ui))
+                .show(ui, |ui| inset_content(ui, |ui| self.download_status(ui)))
                 .response
                 .rect
                 .top()
@@ -1293,9 +1282,11 @@ impl eframe::App for PlunderedApp {
         };
         let central = egui::CentralPanel::default()
             .frame(central_frame)
-            .show(ui, |ui| match self.page {
-                Page::Home => self.home_page(ui),
-                Page::Queue => self.queue_page(ui),
+            .show(ui, |ui| {
+                inset_content(ui, |ui| match self.page {
+                    Page::Home => self.home_page(ui),
+                    Page::Queue => self.queue_page(ui),
+                });
             });
         if self.bulk_actions_visible() {
             self.bulk_actions(&context, central.response.rect.center().x, content_bottom);
@@ -1305,17 +1296,7 @@ impl eframe::App for PlunderedApp {
         self.modals(&context);
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        if self.minimized {
-            if let Some(settings) = &self.unminimized_window_settings {
-                storage.set_string(WINDOW_STORAGE_KEY, settings.clone());
-            }
-        } else {
-            self.unminimized_window_settings = storage.get_string(WINDOW_STORAGE_KEY);
-        }
-    }
-
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_download();
     }
 }

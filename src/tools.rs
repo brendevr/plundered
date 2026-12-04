@@ -5,23 +5,60 @@ use std::sync::mpsc::Sender;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::net;
+use crate::{files, net};
+
+pub struct PinnedAsset {
+    pub name: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+}
+
+const DENO_VERSION: &str = "v2.9.8";
+const FFMPEG_VERSION: &str = "b6.1.1";
 
 #[cfg(windows)]
 mod platform {
+    use super::PinnedAsset;
+
     pub const EXECUTABLE_SUFFIX: &str = ".exe";
     pub const YTDLP_ASSET: &str = "yt-dlp.exe";
-    pub const DENO_ASSET: &str = "deno-x86_64-pc-windows-msvc.zip";
-    pub const FFMPEG_ASSET: &str = "ffmpeg-win32-x64.gz";
-    pub const FFPROBE_ASSET: &str = "ffprobe-win32-x64.gz";
+    pub const DENO_ASSET: PinnedAsset = PinnedAsset {
+        name: "deno-x86_64-pc-windows-msvc.zip",
+        size: 42_917_472,
+        sha256: "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf",
+    };
+    pub const FFMPEG_ASSET: PinnedAsset = PinnedAsset {
+        name: "ffmpeg-win32-x64.gz",
+        size: 29_581_307,
+        sha256: "8883a3dffbd0a16cf4ef95206ea05283f78908dbfb118f73c83f4951dcc06d77",
+    };
+    pub const FFPROBE_ASSET: PinnedAsset = PinnedAsset {
+        name: "ffprobe-win32-x64.gz",
+        size: 29_521_644,
+        sha256: "f309e6223ad89d2fe54bccd420a7709b66fd27540674e92309578ed491a43c8d",
+    };
 }
 #[cfg(not(windows))]
 mod platform {
+    use super::PinnedAsset;
+
     pub const EXECUTABLE_SUFFIX: &str = "";
     pub const YTDLP_ASSET: &str = "yt-dlp_linux";
-    pub const DENO_ASSET: &str = "deno-x86_64-unknown-linux-gnu.zip";
-    pub const FFMPEG_ASSET: &str = "ffmpeg-linux-x64.gz";
-    pub const FFPROBE_ASSET: &str = "ffprobe-linux-x64.gz";
+    pub const DENO_ASSET: PinnedAsset = PinnedAsset {
+        name: "deno-x86_64-unknown-linux-gnu.zip",
+        size: 41_963_064,
+        sha256: "e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609",
+    };
+    pub const FFMPEG_ASSET: PinnedAsset = PinnedAsset {
+        name: "ffmpeg-linux-x64.gz",
+        size: 29_354_986,
+        sha256: "bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa",
+    };
+    pub const FFPROBE_ASSET: PinnedAsset = PinnedAsset {
+        name: "ffprobe-linux-x64.gz",
+        size: 29_276_839,
+        sha256: "25d9b6ccb05e3d9de9e04e31e2506d8dd7f9f0418981965ac6df12e8d3afd067",
+    };
 }
 
 const MANIFEST: &str = "versions.json";
@@ -44,7 +81,16 @@ pub fn executable_name(name: &str) -> String {
 pub struct ToolPaths {
     pub yt_dlp: PathBuf,
     pub deno: PathBuf,
-    pub ffmpeg_directory: Option<PathBuf>,
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+}
+
+impl ToolPaths {
+    pub fn all_exist(&self) -> bool {
+        [&self.yt_dlp, &self.deno, &self.ffmpeg, &self.ffprobe]
+            .iter()
+            .all(|path| path.is_file())
+    }
 }
 
 pub fn tool_paths() -> ToolPaths {
@@ -52,20 +98,9 @@ pub fn tool_paths() -> ToolPaths {
     ToolPaths {
         yt_dlp: bin.join(executable_name("yt-dlp")),
         deno: bin.join(executable_name("deno")),
-        ffmpeg_directory: if system_ffmpeg() { None } else { Some(bin) },
+        ffmpeg: bin.join(executable_name("ffmpeg")),
+        ffprobe: bin.join(executable_name("ffprobe")),
     }
-}
-
-pub fn system_ffmpeg() -> bool {
-    if cfg!(windows) {
-        return false;
-    }
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let found =
-        |name: &str| std::env::split_paths(&path).any(|directory| directory.join(name).is_file());
-    found("ffmpeg") && found("ffprobe")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,20 +133,6 @@ impl Tool {
             Tool::Ffmpeg => "ffmpeg",
         }
     }
-    fn repository(self) -> &'static str {
-        match self {
-            Tool::YtDlp => "yt-dlp/yt-dlp",
-            Tool::Deno => "denoland/deno",
-            Tool::Ffmpeg => "eugeneware/ffmpeg-static",
-        }
-    }
-    fn assets(self) -> &'static [&'static str] {
-        match self {
-            Tool::YtDlp => &[platform::YTDLP_ASSET],
-            Tool::Deno => &[platform::DENO_ASSET],
-            Tool::Ffmpeg => &[platform::FFMPEG_ASSET, platform::FFPROBE_ASSET],
-        }
-    }
     fn files(self) -> Vec<String> {
         match self {
             Tool::YtDlp => vec![executable_name("yt-dlp")],
@@ -125,26 +146,66 @@ struct Asset {
     name: String,
     url: String,
     size: u64,
-    digest: Option<String>,
+    sha256: Option<String>,
 }
 
-fn find_asset(release: &Value, name: &str) -> Result<Asset, String> {
-    let assets = release["assets"]
-        .as_array()
-        .ok_or("release has no assets")?;
-    let asset = assets
+fn pinned_assets(repository: &str, version: &str, assets: &[PinnedAsset]) -> Vec<Asset> {
+    assets
         .iter()
-        .find(|asset| asset["name"].as_str() == Some(name))
-        .ok_or_else(|| format!("release asset {name} not found"))?;
-    Ok(Asset {
-        name: name.to_string(),
+        .map(|asset| Asset {
+            name: asset.name.to_string(),
+            url: format!(
+                "https://github.com/{repository}/releases/download/{version}/{}",
+                asset.name
+            ),
+            size: asset.size,
+            sha256: Some(asset.sha256.to_string()),
+        })
+        .collect()
+}
+
+fn latest_yt_dlp(agent: &ureq::Agent) -> Result<(String, Vec<Asset>), String> {
+    let url = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+    let text = net::get_string(agent, url)?;
+    let release: Value = serde_json::from_str(&text).map_err(|error| format!("{url}: {error}"))?;
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or_else(|| format!("{url}: no tag_name"))?
+        .to_string();
+    let asset = release["assets"]
+        .as_array()
+        .ok_or("release has no assets")?
+        .iter()
+        .find(|asset| asset["name"].as_str() == Some(platform::YTDLP_ASSET))
+        .ok_or_else(|| format!("release asset {} not found", platform::YTDLP_ASSET))?;
+    let asset = Asset {
+        name: platform::YTDLP_ASSET.to_string(),
         url: asset["browser_download_url"]
             .as_str()
             .ok_or("asset has no download URL")?
             .to_string(),
         size: asset["size"].as_u64().unwrap_or(0),
-        digest: asset["digest"].as_str().and_then(parse_digest),
-    })
+        sha256: None,
+    };
+    Ok((tag, vec![asset]))
+}
+
+fn wanted_release(agent: &ureq::Agent, tool: Tool) -> Result<(String, Vec<Asset>), String> {
+    match tool {
+        Tool::YtDlp => latest_yt_dlp(agent),
+        Tool::Deno => Ok((
+            DENO_VERSION.to_string(),
+            pinned_assets("denoland/deno", DENO_VERSION, &[platform::DENO_ASSET]),
+        )),
+        Tool::Ffmpeg => Ok((
+            FFMPEG_VERSION.to_string(),
+            pinned_assets(
+                "eugeneware/ffmpeg-static",
+                FFMPEG_VERSION,
+                &[platform::FFMPEG_ASSET, platform::FFPROBE_ASSET],
+            ),
+        )),
+    }
 }
 
 pub fn run_update(sender: &Sender<DependencyMessage>) -> Result<(), String> {
@@ -157,33 +218,12 @@ pub fn run_update(sender: &Sender<DependencyMessage>) -> Result<(), String> {
         .map_err(|error| format!("Cannot create {}: {error}", bin.display()))?;
     let mut manifest = load_manifest(&bin);
 
-    let mut tools = vec![Tool::YtDlp, Tool::Deno];
-    if system_ffmpeg() {
-        log(
-            LogKind::Dim,
-            "Using the system's ffmpeg and ffprobe.".into(),
-        );
-    } else {
-        tools.push(Tool::Ffmpeg);
-    }
-
     let mut plans: Vec<(Tool, String, Vec<Asset>)> = Vec::new();
-    for tool in tools {
-        log(
-            LogKind::Info,
-            format!("Checking for the latest {}...", tool.name()),
-        );
-        let url = format!(
-            "https://api.github.com/repos/{}/releases/latest",
-            tool.repository()
-        );
-        let text = net::get_string(&agent, &url)?;
-        let release: Value =
-            serde_json::from_str(&text).map_err(|error| format!("{url}: {error}"))?;
-        let tag = release["tag_name"]
-            .as_str()
-            .ok_or_else(|| format!("{url}: no tag_name"))?
-            .to_string();
+    for tool in [Tool::YtDlp, Tool::Deno, Tool::Ffmpeg] {
+        if tool == Tool::YtDlp {
+            log(LogKind::Info, "Checking for the latest yt-dlp...".into());
+        }
+        let (tag, assets) = wanted_release(&agent, tool)?;
         let installed = manifest[tool.name()].as_str() == Some(tag.as_str())
             && tool.files().iter().all(|file| bin.join(file).is_file());
         if installed {
@@ -193,11 +233,6 @@ pub fn run_update(sender: &Sender<DependencyMessage>) -> Result<(), String> {
             );
             continue;
         }
-        let assets = tool
-            .assets()
-            .iter()
-            .map(|asset| find_asset(&release, asset))
-            .collect::<Result<Vec<_>, _>>()?;
         log(
             LogKind::Info,
             format!("{} {tag} will be downloaded.", tool.name()),
@@ -241,7 +276,10 @@ pub fn run_update(sender: &Sender<DependencyMessage>) -> Result<(), String> {
             })?;
             done += asset.size;
 
-            let expected = expected_sha256(&agent, tool, asset)?;
+            let expected = match &asset.sha256 {
+                Some(sha256) => sha256.clone(),
+                None => published_sha256(&agent, asset)?,
+            };
             let actual = sha256_hex(&bytes);
             if actual != expected {
                 return Err(format!(
@@ -263,21 +301,11 @@ pub fn run_update(sender: &Sender<DependencyMessage>) -> Result<(), String> {
     Ok(())
 }
 
-fn expected_sha256(agent: &ureq::Agent, tool: Tool, asset: &Asset) -> Result<String, String> {
-    let missing = || format!("No checksum found for {}", asset.name);
-    match tool {
-        Tool::YtDlp => {
-            let url = asset.url.replace(&asset.name, "SHA2-256SUMS");
-            let text = String::from_utf8_lossy(&net::get_bytes(agent, &url, |_| {})?).to_string();
-            parse_sums_file(&text, &asset.name).ok_or_else(missing)
-        }
-        Tool::Deno => {
-            let url = format!("{}.sha256sum", asset.url);
-            let text = String::from_utf8_lossy(&net::get_bytes(agent, &url, |_| {})?).to_string();
-            find_sha256_token(&text).ok_or_else(missing)
-        }
-        Tool::Ffmpeg => asset.digest.clone().ok_or_else(missing),
-    }
+fn published_sha256(agent: &ureq::Agent, asset: &Asset) -> Result<String, String> {
+    let url = asset.url.replace(&asset.name, "SHA2-256SUMS");
+    let text = String::from_utf8_lossy(&net::get_bytes(agent, &url, |_| {})?).to_string();
+    parse_sums_file(&text, &asset.name)
+        .ok_or_else(|| format!("No checksum found for {}", asset.name))
 }
 
 fn install(tool: Tool, contents: Vec<(String, Vec<u8>)>, bin: &Path) -> Result<(), String> {
@@ -320,15 +348,25 @@ fn install(tool: Tool, contents: Vec<(String, Vec<u8>)>, bin: &Path) -> Result<(
 
 fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary_path = path.with_extension("download");
-    std::fs::write(&temporary_path, bytes)
-        .map_err(|error| format!("{}: {error}", temporary_path.display()))?;
+    let result = write_temporary_executable(&temporary_path, bytes)
+        .and_then(|()| files::rename(&temporary_path, path));
+    if result.is_err() {
+        let _ = files::remove_file(&temporary_path);
+    }
+    result
+}
+
+fn write_temporary_executable(temporary_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    files::write(temporary_path, bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temporary_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| format!("{}: {error}", temporary_path.display()))?;
+        files::retry(|| {
+            std::fs::set_permissions(temporary_path, std::fs::Permissions::from_mode(0o755))
+        })
+        .map_err(|error| format!("{}: {error}", temporary_path.display()))?;
     }
-    std::fs::rename(&temporary_path, path).map_err(|error| format!("{}: {error}", path.display()))
+    Ok(())
 }
 
 fn load_manifest(bin: &Path) -> Value {
@@ -340,9 +378,7 @@ fn load_manifest(bin: &Path) -> Value {
 }
 
 fn save_manifest(bin: &Path, manifest: &Value) -> Result<(), String> {
-    let path = bin.join(MANIFEST);
-    std::fs::write(&path, manifest.to_string())
-        .map_err(|error| format!("{}: {error}", path.display()))
+    files::write(&bin.join(MANIFEST), manifest.to_string().as_bytes())
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -363,15 +399,4 @@ pub fn parse_sums_file(text: &str, name: &str) -> Option<String> {
         let file = parts.next()?.trim_start_matches('*');
         (file == name && is_sha256_hex(hash)).then(|| hash.to_ascii_lowercase())
     })
-}
-
-pub fn find_sha256_token(text: &str) -> Option<String> {
-    text.split(|character: char| character.is_whitespace() || character == ':')
-        .find(|token| is_sha256_hex(token))
-        .map(str::to_ascii_lowercase)
-}
-
-pub fn parse_digest(digest: &str) -> Option<String> {
-    let hex = digest.strip_prefix("sha256:")?;
-    is_sha256_hex(hex).then(|| hex.to_ascii_lowercase())
 }

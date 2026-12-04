@@ -4,9 +4,14 @@ mod app;
 #[cfg(target_os = "linux")]
 mod color_scheme;
 mod console;
+mod cover;
+mod files;
+mod fonts;
 mod icons;
 mod library;
 mod net;
+mod opener;
+mod process;
 mod sanitize;
 mod settings;
 mod style;
@@ -15,9 +20,11 @@ mod tools;
 mod urlclean;
 mod ytdlp;
 
+use std::cell::Cell;
+
 use eframe::egui;
 
-fn main() -> eframe::Result {
+fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Plundered")
         .with_app_id("plundered")
@@ -26,14 +33,32 @@ fn main() -> eframe::Result {
     if let Some(icon) = icons::window_icon(256) {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions {
+    eframe::NativeOptions {
         viewport,
+        renderer,
         persist_window: true,
         ..Default::default()
-    };
+    }
+}
+
+fn run(renderer: eframe::Renderer, started: &Cell<bool>) -> eframe::Result {
     eframe::run_native(
         "Plundered",
-        options,
-        Box::new(|creation_context| Ok(Box::new(app::PlunderedApp::new(creation_context)))),
+        native_options(renderer),
+        Box::new(|creation_context| {
+            started.set(true);
+            Ok(Box::new(app::PlunderedApp::new(creation_context)))
+        }),
     )
+}
+
+fn main() -> eframe::Result {
+    let started = Cell::new(false);
+    match run(eframe::Renderer::Wgpu, &started) {
+        Err(error) if !started.get() => {
+            eprintln!("Could not start with wgpu ({error}), retrying with OpenGL.");
+            run(eframe::Renderer::Glow, &started)
+        }
+        result => result,
+    }
 }

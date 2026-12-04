@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 use eframe::egui::{self, Color32, Vec2};
 
 const APP_LOGO_SVG: &[u8] = include_bytes!("../icon.svg");
+const SHADOW_SIGMA_FRACTION: f32 = 0.035;
+const SHADOW_PADDING_SIGMAS: f32 = 3.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
@@ -32,6 +34,7 @@ impl Icon {
 pub struct Icons {
     masks: HashMap<(Icon, u32), egui::TextureHandle>,
     logos: HashMap<u32, egui::TextureHandle>,
+    logo_shadows: HashMap<u32, egui::TextureHandle>,
 }
 
 impl Icons {
@@ -92,6 +95,49 @@ impl Icons {
             Vec2::splat(size),
         ))
     }
+}
+
+impl Icons {
+    pub fn logo_shadow(&mut self, context: &egui::Context, size: f32) -> egui::Image<'static> {
+        let pixels = pixel_size(context, size);
+        let sigma = pixels as f32 * SHADOW_SIGMA_FRACTION;
+        let padding = (sigma * SHADOW_PADDING_SIGMAS).ceil() as u32;
+        let texture = self.logo_shadows.entry(pixels).or_insert_with(|| {
+            let image = app_logo_tree()
+                .and_then(|tree| rasterize(tree, pixels, pixels))
+                .map(|pixmap| blurred_mask(&pixmap, padding, sigma))
+                .unwrap_or_else(|| egui::ColorImage::filled([1, 1], Color32::TRANSPARENT));
+            context.load_texture(
+                format!("logo-shadow-{pixels}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let padded_size = size * (pixels + 2 * padding) as f32 / pixels as f32;
+        egui::Image::from_texture(egui::load::SizedTexture::new(
+            texture.id(),
+            Vec2::splat(padded_size),
+        ))
+    }
+}
+
+fn blurred_mask(pixmap: &resvg::tiny_skia::Pixmap, padding: u32, sigma: f32) -> egui::ColorImage {
+    let side = pixmap.width() + 2 * padding;
+    let mut alpha = image::GrayImage::new(side, pixmap.height() + 2 * padding);
+    for (index, pixel) in pixmap.pixels().iter().enumerate() {
+        let x = index as u32 % pixmap.width();
+        let y = index as u32 / pixmap.width();
+        alpha.put_pixel(x + padding, y + padding, image::Luma([pixel.alpha()]));
+    }
+    let blurred = image::imageops::blur(&alpha, sigma);
+    let pixels = blurred
+        .pixels()
+        .map(|&image::Luma([value])| Color32::from_rgba_premultiplied(value, value, value, value))
+        .collect();
+    egui::ColorImage::new(
+        [blurred.width() as usize, blurred.height() as usize],
+        pixels,
+    )
 }
 
 pub fn window_icon(size: u32) -> Option<egui::IconData> {

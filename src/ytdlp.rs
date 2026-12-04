@@ -1,35 +1,31 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
 use crate::console::LineSplitter;
+use crate::cover;
 use crate::library::{Entry, NO_PLAYLIST};
+use crate::process::{self, ProcessSlot, TrackedChild};
+use crate::thumbnails::{SharedSource, ranked_thumbnail_urls};
 use crate::tools::{LogKind, ToolPaths};
 
 fn base_command(tools: &ToolPaths) -> Command {
-    let mut command = Command::new(&tools.yt_dlp);
+    let mut command = process::command(&tools.yt_dlp);
     command
         .arg("--ignore-config")
         .arg("--no-warnings")
         .arg("--js-runtimes")
         .arg(format!("deno:{}", tools.deno.display()));
-    if let Some(directory) = &tools.ffmpeg_directory {
+    if let Some(directory) = tools.ffmpeg.parent() {
         command.arg("--ffmpeg-location").arg(directory);
     }
     command
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8");
-    command.stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     command
 }
 
@@ -40,12 +36,16 @@ pub struct Fetched {
 }
 
 pub fn fetch(tools: &ToolPaths, url: &str) -> Result<Fetched, String> {
-    let output = base_command(tools)
+    let mut command = base_command(tools);
+    command
         .arg("--flat-playlist")
         .arg("-J")
         .arg("--")
         .arg(url)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = TrackedChild::spawn(&mut command)
+        .and_then(TrackedChild::wait_with_output)
         .map_err(|error| format!("Could not run yt-dlp: {error}"))?;
     match serde_json::from_slice::<Value>(&output.stdout) {
         Ok(json) => Ok(parse_info(&json)),
@@ -93,11 +93,30 @@ fn parse_entry(value: &Value) -> Option<Entry> {
     Some(Entry {
         video_id: id.to_string(),
         title: title.to_string(),
-        artist: value["artist"]
+        artist: artist_from(&value["artists"], &value["artist"]),
+        thumbnail_urls: ranked_thumbnail_urls(value),
+    })
+}
+
+pub fn artist_from(artists: &Value, artist: &Value) -> Option<String> {
+    let joined = artists
+        .as_array()
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|joined| !joined.is_empty());
+    joined.or_else(|| {
+        artist
             .as_str()
             .map(str::trim)
             .filter(|artist| !artist.is_empty())
-            .map(String::from),
+            .map(String::from)
     })
 }
 
@@ -116,16 +135,20 @@ fn last_error_line(stderr: &str) -> String {
 pub struct Downloaded {
     pub filepath: Option<PathBuf>,
     pub title: Option<String>,
-    pub artist: Option<String>,
+    pub artists: Value,
+    pub artist: Value,
 }
 
-const CROP_TO_PNG_POSTPROCESSOR: &str = "FFmpegThumbnailsConvertor:format=png;when=before_dl";
-const CROP_THUMBNAIL_ARGUMENTS: &str =
-    r"ThumbnailsConvertor+ffmpeg_o:-vf 'crop=min(iw\,ih):min(iw\,ih)' -qmin 1 -q:v 1";
+impl Downloaded {
+    pub fn artist(&self) -> Option<String> {
+        artist_from(&self.artists, &self.artist)
+    }
+}
 
 const PRINT_PREFIX: &str = "PLUNDERED_";
 const PATH_PREFIX: &str = "PLUNDERED_PATH ";
 const TITLE_PREFIX: &str = "PLUNDERED_TITLE ";
+const ARTISTS_PREFIX: &str = "PLUNDERED_ARTISTS ";
 const ARTIST_PREFIX: &str = "PLUNDERED_ARTIST ";
 
 pub fn parse_print_line(line: &str, downloaded: &mut Downloaded) {
@@ -137,17 +160,20 @@ pub fn parse_print_line(line: &str, downloaded: &mut Downloaded) {
             .filter(|text| !text.is_empty())
             .map(String::from)
     };
+    let json_value = |text: &str| serde_json::from_str::<Value>(text.trim()).unwrap_or_default();
     let line = line.trim_end_matches(['\r', '\n']);
     if let Some(path) = line.strip_prefix(PATH_PREFIX) {
         downloaded.filepath = Some(PathBuf::from(path));
     } else if let Some(title) = line.strip_prefix(TITLE_PREFIX) {
         downloaded.title = json_string(title);
+    } else if let Some(artists) = line.strip_prefix(ARTISTS_PREFIX) {
+        downloaded.artists = json_value(artists);
     } else if let Some(artist) = line.strip_prefix(ARTIST_PREFIX) {
-        downloaded.artist = json_string(artist);
+        downloaded.artist = json_value(artist);
     }
 }
 
-pub fn download_arguments(video_id: &str, work_directory: &Path, crop: bool) -> Vec<String> {
+pub fn download_arguments(video_id: &str, work_directory: &Path) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "--no-playlist",
         "-f",
@@ -155,26 +181,10 @@ pub fn download_arguments(video_id: &str, work_directory: &Path, crop: bool) -> 
         "-x",
         "--audio-format",
         "opus",
-        "--embed-thumbnail",
     ]
     .iter()
     .map(|argument| argument.to_string())
     .collect();
-    if crop {
-        arguments.extend(
-            [
-                "--use-postprocessor",
-                CROP_TO_PNG_POSTPROCESSOR,
-                "--convert-thumbnails",
-                "jpg",
-                "--ppa",
-                CROP_THUMBNAIL_ARGUMENTS,
-            ]
-            .map(String::from),
-        );
-    } else {
-        arguments.extend(["--convert-thumbnails", "jpg"].map(String::from));
-    }
     arguments.extend([
         "-P".into(),
         work_directory.display().to_string(),
@@ -185,6 +195,8 @@ pub fn download_arguments(video_id: &str, work_directory: &Path, crop: bool) -> 
         "--print".into(),
         format!("after_move:{TITLE_PREFIX}%(title)j"),
         "--print".into(),
+        format!("after_move:{ARTISTS_PREFIX}%(artists)j"),
+        "--print".into(),
         format!("after_move:{ARTIST_PREFIX}%(artist)j"),
         "--".into(),
         format!("https://www.youtube.com/watch?v={video_id}"),
@@ -192,25 +204,65 @@ pub fn download_arguments(video_id: &str, work_directory: &Path, crop: bool) -> 
     arguments
 }
 
+pub struct DownloadJob {
+    pub video_id: String,
+    pub work_directory: PathBuf,
+    pub crop: bool,
+    pub thumbnail: Arc<SharedSource>,
+}
+
 pub fn download(
     tools: &ToolPaths,
-    video_id: &str,
-    work_directory: &Path,
-    crop: bool,
-    child_slot: &Arc<Mutex<Option<Child>>>,
+    job: &DownloadJob,
+    process_slot: &ProcessSlot,
     log: Sender<(LogKind, String)>,
 ) -> Result<Downloaded, String> {
+    let downloaded = download_audio(tools, job, process_slot, &log)?;
+    let Some(path) = &downloaded.filepath else {
+        return Err("yt-dlp did not report the downloaded file".into());
+    };
+    let thumbnail = job.thumbnail.wait();
+    if process_slot.is_stopped() {
+        return Err(process::STOPPED_MESSAGE.into());
+    }
+    match thumbnail {
+        Some(source) => match cover::embed(&tools.ffmpeg, path, &source, job.crop, process_slot) {
+            Ok(()) => {
+                let _ = log.send((LogKind::Dim, "Embedded the cover art.".into()));
+            }
+            Err(error) if error == process::STOPPED_MESSAGE => return Err(error),
+            Err(error) => {
+                let _ = log.send((
+                    LogKind::Error,
+                    format!("{error}. Saving without cover art."),
+                ));
+            }
+        },
+        None => {
+            let _ = log.send((
+                LogKind::Error,
+                "Couldn't download the thumbnail. Saving without cover art.".into(),
+            ));
+        }
+    }
+    Ok(downloaded)
+}
+
+fn download_audio(
+    tools: &ToolPaths,
+    job: &DownloadJob,
+    process_slot: &ProcessSlot,
+    log: &Sender<(LogKind, String)>,
+) -> Result<Downloaded, String> {
+    let work_directory = &job.work_directory;
     std::fs::create_dir_all(work_directory)
         .map_err(|error| format!("{}: {error}", work_directory.display()))?;
-    let mut child = base_command(tools)
-        .args(download_arguments(video_id, work_directory, crop))
+    let mut command = base_command(tools);
+    command
+        .args(download_arguments(&job.video_id, work_directory))
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("Could not run yt-dlp: {error}"))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    *child_slot.lock().unwrap() = Some(child);
+        .stderr(Stdio::piped());
+    let (stdout, stderr) = process_slot.spawn(&mut command)?;
 
     let stderr_log = log.clone();
     let stderr_thread = std::thread::spawn(move || {
@@ -242,13 +294,7 @@ pub fn download(
     }
     let stderr_text = stderr_thread.join().unwrap_or_default();
 
-    let status = {
-        let mut guard = child_slot.lock().unwrap();
-        match guard.take() {
-            Some(mut child) => child.wait().map_err(|error| error.to_string())?,
-            None => return Err("Download was stopped".into()),
-        }
-    };
+    let status = process_slot.wait()?;
     if !status.success() {
         return Err(last_error_line(&stderr_text));
     }

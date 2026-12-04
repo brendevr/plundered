@@ -34,7 +34,6 @@ impl Settings {
             std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
         }
         let value = json!({ "download_folder": self.download_folder.to_string_lossy() });
-        std::fs::write(&path, value.to_string())
-            .map_err(|error| format!("{}: {error}", path.display()))
+        crate::files::write(&path, value.to_string().as_bytes())
     }
 }
