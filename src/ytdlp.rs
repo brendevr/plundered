@@ -1,16 +1,16 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use eframe::egui::Rect;
 use serde_json::Value;
 
 use crate::console::LineSplitter;
 use crate::cover;
-use crate::library::{Entry, NO_PLAYLIST};
+use crate::library::{Entry, NO_PLAYLIST, SongInfo};
 use crate::process::{self, ProcessSlot, TrackedChild};
-use crate::thumbnails::{SharedSource, ranked_thumbnail_urls};
+use crate::thumbnails::{CoverSource, ranked_thumbnail_urls};
 use crate::tools::{LogKind, ToolPaths};
 
 fn base_command(tools: &ToolPaths) -> Command {
@@ -207,8 +207,14 @@ pub fn download_arguments(video_id: &str, work_directory: &Path) -> Vec<String> 
 pub struct DownloadJob {
     pub video_id: String,
     pub work_directory: PathBuf,
-    pub crop: bool,
-    pub thumbnail: Arc<SharedSource>,
+    pub info: SongInfo,
+    pub crop: Rect,
+    pub thumbnail: CoverSource,
+}
+
+pub struct Saved {
+    pub filepath: PathBuf,
+    pub info: SongInfo,
 }
 
 pub fn download(
@@ -216,26 +222,27 @@ pub fn download(
     job: &DownloadJob,
     process_slot: &ProcessSlot,
     log: Sender<(LogKind, String)>,
-) -> Result<Downloaded, String> {
+) -> Result<Saved, String> {
     let downloaded = download_audio(tools, job, process_slot, &log)?;
-    let Some(path) = &downloaded.filepath else {
+    let Some(path) = downloaded.filepath.clone() else {
         return Err("yt-dlp did not report the downloaded file".into());
     };
+    let info = job
+        .info
+        .resolved(downloaded.title.clone(), downloaded.artist());
     let thumbnail = job.thumbnail.wait();
     if process_slot.is_stopped() {
         return Err(process::STOPPED_MESSAGE.into());
     }
-    match thumbnail {
-        Some(source) => match cover::embed(&tools.ffmpeg, path, &source, job.crop, process_slot) {
-            Ok(()) => {
-                let _ = log.send((LogKind::Dim, "Embedded the cover art.".into()));
-            }
-            Err(error) if error == process::STOPPED_MESSAGE => return Err(error),
+    let cover = match thumbnail {
+        Some(source) => match cover::prepare(&source, job.crop) {
+            Ok(cover) => Some(cover),
             Err(error) => {
                 let _ = log.send((
                     LogKind::Error,
                     format!("{error}. Saving without cover art."),
                 ));
+                None
             }
         },
         None => {
@@ -243,9 +250,36 @@ pub fn download(
                 LogKind::Error,
                 "Couldn't download the thumbnail. Saving without cover art.".into(),
             ));
+            None
+        }
+    };
+    let embedded = cover::embed(
+        &tools.ffmpeg,
+        &path,
+        &info.title,
+        info.artist.as_deref(),
+        cover.as_ref(),
+        process_slot,
+    );
+    match embedded {
+        Ok(()) if cover.is_some() => {
+            let _ = log.send((LogKind::Dim, "Embedded the cover art and tags.".into()));
+        }
+        Ok(()) => {
+            let _ = log.send((LogKind::Dim, "Wrote the tags.".into()));
+        }
+        Err(error) if error == process::STOPPED_MESSAGE => return Err(error),
+        Err(error) => {
+            let _ = log.send((
+                LogKind::Error,
+                format!("{error}. Saving without tags or cover art."),
+            ));
         }
     }
-    Ok(downloaded)
+    Ok(Saved {
+        filepath: path,
+        info,
+    })
 }
 
 fn download_audio(

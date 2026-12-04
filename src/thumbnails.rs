@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::crop;
+use crate::normalized::{NormalizedImage, normalize_fetched};
 use crate::tools::ToolPaths;
 
 const DOWNLOAD_WORKER_COUNT: usize = 4;
@@ -20,39 +22,45 @@ const KNOWN_THUMBNAIL_PATHS: [&str; 4] = [
     "vi/{id}/sddefault.jpg",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowKey {
+    image_id: u64,
+    bounds: (u32, u32, u32, u32),
+}
+
+#[derive(Clone, Copy)]
 enum Variant {
-    Row { crop: bool },
-    Full,
+    Row { song_index: usize, key: RowKey },
+    Full { image_id: u64 },
 }
 
 enum Source {
     Downloading,
-    Ready(Arc<Vec<u8>>),
+    Ready(Arc<NormalizedImage>),
     Failed,
 }
 
 #[derive(Default)]
 pub struct SharedSource {
-    result: Mutex<Option<Option<Arc<Vec<u8>>>>>,
+    result: Mutex<Option<Option<Arc<NormalizedImage>>>>,
     finished: Condvar,
 }
 
 impl SharedSource {
-    fn finish(&self, bytes: Option<Arc<Vec<u8>>>) {
-        *self.result.lock().unwrap() = Some(bytes);
+    fn finish(&self, image: Option<Arc<NormalizedImage>>) {
+        *self.result.lock().unwrap() = Some(image);
         self.finished.notify_all();
     }
 
     fn state(&self) -> Source {
         match &*self.result.lock().unwrap() {
             None => Source::Downloading,
-            Some(Some(bytes)) => Source::Ready(Arc::clone(bytes)),
+            Some(Some(image)) => Source::Ready(Arc::clone(image)),
             Some(None) => Source::Failed,
         }
     }
 
-    pub fn wait(&self) -> Option<Arc<Vec<u8>>> {
+    pub fn wait(&self) -> Option<Arc<NormalizedImage>> {
         let guard = self.result.lock().unwrap();
         let (guard, _) = self
             .finished
@@ -62,31 +70,46 @@ impl SharedSource {
     }
 }
 
-enum Slot {
-    Waiting,
-    Decoding,
-    Ready(egui::TextureHandle),
-    Failed,
+pub enum CoverSource {
+    Fetched(Arc<SharedSource>),
+    Picked(Arc<NormalizedImage>),
+}
+
+impl CoverSource {
+    pub fn wait(&self) -> Option<Arc<NormalizedImage>> {
+        match self {
+            Self::Fetched(source) => source.wait(),
+            Self::Picked(image) => Some(Arc::clone(image)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RowTexture {
+    requested: Option<RowKey>,
+    shown: Option<egui::TextureHandle>,
+}
+
+struct FullTexture {
+    image_id: u64,
+    texture: Option<egui::TextureHandle>,
 }
 
 enum WorkerResult {
-    Downloaded {
-        video_id: String,
-    },
+    Downloaded,
     Decoded {
-        video_id: String,
         variant: Variant,
         image: Option<egui::ColorImage>,
     },
 }
 
 type DownloadJob = (String, Vec<String>, ToolPaths, Arc<SharedSource>);
-type DecodeJob = (String, Variant, Arc<Vec<u8>>);
+type DecodeJob = (Variant, Arc<NormalizedImage>);
 
 pub struct Thumbnails {
     sources: HashMap<String, Arc<SharedSource>>,
-    rows: HashMap<(String, bool), Slot>,
-    full: Option<(String, Slot)>,
+    rows: HashMap<usize, RowTexture>,
+    full: Option<FullTexture>,
     download_sender: Sender<DownloadJob>,
     decode_sender: Sender<DecodeJob>,
     result_receiver: Receiver<WorkerResult>,
@@ -102,16 +125,15 @@ impl Thumbnails {
             &result_sender,
             move |(video_id, fetch_urls, tools, source): DownloadJob| {
                 source.finish(download_best(&agent, &tools, &video_id, &fetch_urls).map(Arc::new));
-                WorkerResult::Downloaded { video_id }
+                WorkerResult::Downloaded
             },
         );
         let decode_sender = spawn_pool(
             DECODE_WORKER_COUNT,
             context,
             &result_sender,
-            |(video_id, variant, bytes): DecodeJob| WorkerResult::Decoded {
-                image: decode(&bytes, variant),
-                video_id,
+            |(variant, source): DecodeJob| WorkerResult::Decoded {
+                image: decode(&source, variant),
                 variant,
             },
         );
@@ -153,107 +175,105 @@ impl Thumbnails {
         }))
     }
 
+    pub fn source_image(&self, video_id: &str) -> Option<Arc<NormalizedImage>> {
+        match self.sources.get(video_id)?.state() {
+            Source::Ready(image) => Some(image),
+            Source::Downloading | Source::Failed => None,
+        }
+    }
+
+    pub fn song_image(
+        &self,
+        video_id: &str,
+        custom_image: Option<&Arc<NormalizedImage>>,
+    ) -> Option<Arc<NormalizedImage>> {
+        custom_image
+            .cloned()
+            .or_else(|| self.source_image(video_id))
+    }
+
+    pub fn cover_source(
+        &mut self,
+        video_id: &str,
+        custom_image: Option<&Arc<NormalizedImage>>,
+    ) -> CoverSource {
+        match custom_image {
+            Some(image) => CoverSource::Picked(Arc::clone(image)),
+            None => CoverSource::Fetched(self.source(video_id)),
+        }
+    }
+
     pub fn poll(&mut self, context: &egui::Context) {
         while let Ok(result) = self.result_receiver.try_recv() {
-            match result {
-                WorkerResult::Downloaded { video_id } => {
-                    self.start_waiting(&video_id);
+            let WorkerResult::Decoded { variant, image } = result else {
+                continue;
+            };
+            match variant {
+                Variant::Row { song_index, key } => {
+                    if let Some(row) = self
+                        .rows
+                        .get_mut(&song_index)
+                        .filter(|row| row.requested == Some(key))
+                    {
+                        row.shown = image.map(|image| {
+                            context.load_texture(
+                                format!("thumbnail-row-{song_index}"),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                    }
                 }
-                WorkerResult::Decoded {
-                    video_id,
-                    variant,
-                    image,
-                } => {
-                    let name = match variant {
-                        Variant::Row { crop } => format!("thumbnail-{video_id}-{crop}"),
-                        Variant::Full => format!("thumbnail-full-{video_id}"),
-                    };
-                    let slot = match image {
-                        Some(image) => Slot::Ready(context.load_texture(
-                            name,
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        )),
-                        None => Slot::Failed,
-                    };
-                    match variant {
-                        Variant::Row { crop } => {
-                            self.rows.insert((video_id, crop), slot);
-                        }
-                        Variant::Full => {
-                            if self
-                                .full
-                                .as_ref()
-                                .is_some_and(|(current, _)| *current == video_id)
-                            {
-                                self.full = Some((video_id, slot));
-                            }
-                        }
+                Variant::Full { image_id } => {
+                    if let Some(full) = self.full.as_mut().filter(|full| full.image_id == image_id)
+                    {
+                        full.texture = image.map(|image| {
+                            context.load_texture(
+                                format!("thumbnail-full-{image_id}"),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
                     }
                 }
             }
         }
     }
 
-    pub fn get(&mut self, video_id: &str, crop: bool) -> Option<&egui::TextureHandle> {
-        let key = (video_id.to_string(), crop);
-        if !self.rows.contains_key(&key) {
-            let slot = self.start(video_id, Variant::Row { crop });
-            self.rows.insert(key.clone(), slot);
+    pub fn row(
+        &mut self,
+        song_index: usize,
+        image: &Arc<NormalizedImage>,
+        crop: egui::Rect,
+    ) -> Option<&egui::TextureHandle> {
+        let key = RowKey {
+            image_id: image.id,
+            bounds: crop::pixel_bounds(crop, image.width, image.height),
+        };
+        let row = self.rows.entry(song_index).or_default();
+        if row.requested != Some(key) {
+            row.requested = Some(key);
+            let _ = self
+                .decode_sender
+                .send((Variant::Row { song_index, key }, Arc::clone(image)));
         }
-        match self.rows.get(&key) {
-            Some(Slot::Ready(texture)) => Some(texture),
-            _ => None,
-        }
+        row.shown.as_ref()
     }
 
-    pub fn full(&mut self, video_id: &str) -> Option<&egui::TextureHandle> {
-        let requested = self
+    pub fn full(&mut self, image: &Arc<NormalizedImage>) -> Option<&egui::TextureHandle> {
+        if self
             .full
             .as_ref()
-            .is_some_and(|(current, _)| current == video_id);
-        if !requested {
-            self.full = None;
-            let slot = self.start(video_id, Variant::Full);
-            self.full = Some((video_id.to_string(), slot));
+            .is_none_or(|full| full.image_id != image.id)
+        {
+            self.full = Some(FullTexture {
+                image_id: image.id,
+                texture: None,
+            });
+            let variant = Variant::Full { image_id: image.id };
+            let _ = self.decode_sender.send((variant, Arc::clone(image)));
         }
-        match &self.full {
-            Some((_, Slot::Ready(texture))) => Some(texture),
-            _ => None,
-        }
-    }
-
-    fn start(&mut self, video_id: &str, variant: Variant) -> Slot {
-        match self.source(video_id).state() {
-            Source::Downloading => Slot::Waiting,
-            Source::Failed => Slot::Failed,
-            Source::Ready(bytes) => {
-                let job = (video_id.to_string(), variant, bytes);
-                let _ = self.decode_sender.send(job);
-                Slot::Decoding
-            }
-        }
-    }
-
-    fn start_waiting(&mut self, video_id: &str) {
-        let waiting_rows: Vec<bool> = self
-            .rows
-            .iter()
-            .filter(|((id, _), slot)| id == video_id && matches!(slot, Slot::Waiting))
-            .map(|((_, crop), _)| *crop)
-            .collect();
-        for crop in waiting_rows {
-            let slot = self.start(video_id, Variant::Row { crop });
-            self.rows.insert((video_id.to_string(), crop), slot);
-        }
-        let full_waiting = self
-            .full
-            .as_ref()
-            .is_some_and(|(id, slot)| id == video_id && matches!(slot, Slot::Waiting));
-        if full_waiting {
-            let slot = self.start(video_id, Variant::Full);
-            self.full = Some((video_id.to_string(), slot));
-        }
+        self.full.as_ref().and_then(|full| full.texture.as_ref())
     }
 }
 
@@ -299,9 +319,9 @@ fn download_best(
     tools: &ToolPaths,
     video_id: &str,
     fetch_urls: &[String],
-) -> Option<Vec<u8>> {
-    if let Some(bytes) = download_first(agent, &known_thumbnail_urls(video_id), true) {
-        return Some(bytes);
+) -> Option<NormalizedImage> {
+    if let Some(image) = download_first(agent, &known_thumbnail_urls(video_id), true) {
+        return Some(image);
     }
     let video_url = format!("https://www.youtube.com/watch?v={video_id}");
     if let Ok(fetched) = crate::ytdlp::fetch(tools, &video_url) {
@@ -311,8 +331,8 @@ fn download_best(
             .next()
             .map(|entry| entry.thumbnail_urls)
             .unwrap_or_default();
-        if let Some(bytes) = download_first(agent, &video_urls, true) {
-            return Some(bytes);
+        if let Some(image) = download_first(agent, &video_urls, true) {
+            return Some(image);
         }
     }
     download_first(agent, fetch_urls, false)
@@ -322,11 +342,14 @@ fn download_first(
     agent: &ureq::Agent,
     urls: &[String],
     require_reasonable: bool,
-) -> Option<Vec<u8>> {
+) -> Option<NormalizedImage> {
     urls.iter().take(MAX_DOWNLOAD_ATTEMPTS).find_map(|url| {
         let bytes = crate::net::get_bytes(agent, url, |_| {}).ok()?;
         let image = image::load_from_memory(&bytes).ok()?;
-        (!require_reasonable || is_reasonable_resolution(image.width())).then_some(bytes)
+        if require_reasonable && !is_reasonable_resolution(image.width()) {
+            return None;
+        }
+        normalize_fetched(image).ok()
     })
 }
 
@@ -334,21 +357,18 @@ fn is_reasonable_resolution(width: u32) -> bool {
     width >= MINIMUM_REASONABLE_WIDTH
 }
 
-pub fn decode_source(bytes: &[u8]) -> Option<image::DynamicImage> {
-    image::load_from_memory(bytes).ok().map(trim_letterbox)
-}
-
-fn decode(bytes: &[u8], variant: Variant) -> Option<egui::ColorImage> {
-    let image = decode_source(bytes)?;
+fn decode(source: &NormalizedImage, variant: Variant) -> Option<egui::ColorImage> {
+    let image = image::DynamicImage::ImageRgb8(source.decode()?);
     let image = match variant {
-        Variant::Full => image,
-        Variant::Row { crop } => row_image(image, crop),
+        Variant::Full { .. } => image,
+        Variant::Row { key, .. } => row_image(&image, key.bounds),
     };
     Some(to_color_image(&image))
 }
 
-fn row_image(image: image::DynamicImage, crop: bool) -> image::DynamicImage {
-    let image = if crop { crop_square(&image) } else { image };
+fn row_image(image: &image::DynamicImage, bounds: (u32, u32, u32, u32)) -> image::DynamicImage {
+    let (left, top, width, height) = bounds;
+    let image = image.crop_imm(left, top, width, height);
     if image.height() > ROW_THUMBNAIL_HEIGHT {
         image.resize(
             u32::MAX,
@@ -364,49 +384,6 @@ fn to_color_image(image: &image::DynamicImage) -> egui::ColorImage {
     let rgba = image.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
-}
-
-pub fn trim_letterbox(image: image::DynamicImage) -> image::DynamicImage {
-    let rgb = image.to_rgb8();
-    let (width, height) = rgb.dimensions();
-    let row_is_black = |y: u32| {
-        (0..width).all(|x| {
-            let pixel = rgb.get_pixel(x, y);
-            pixel.0.iter().all(|&channel| channel < 24)
-        })
-    };
-    let top = (0..height).take_while(|&y| row_is_black(y)).count() as u32;
-    let bottom = (0..height).rev().take_while(|&y| row_is_black(y)).count() as u32;
-    let remaining = height.saturating_sub(top + bottom);
-    if (top == 0 && bottom == 0) || remaining < height / 2 {
-        return image;
-    }
-    image.crop_imm(0, top, width, remaining)
-}
-
-pub fn center_square(width: u32, height: u32) -> (u32, u32, u32) {
-    let side = height.min(width);
-    ((width - side) / 2, (height - side) / 2, side)
-}
-
-pub fn crop_square(image: &image::DynamicImage) -> image::DynamicImage {
-    let (left, top, side) = center_square(image.width(), image.height());
-    image.crop_imm(left, top, side, side)
-}
-
-pub fn center_square_uv(width: f32, height: f32) -> egui::Rect {
-    if width <= 0.0 || height <= 0.0 {
-        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    }
-    let side = width.min(height);
-    let horizontal = side / width;
-    let vertical = side / height;
-    let left = (1.0 - horizontal) / 2.0;
-    let top = (1.0 - vertical) / 2.0;
-    egui::Rect::from_min_max(
-        egui::pos2(left, top),
-        egui::pos2(left + horizontal, top + vertical),
-    )
 }
 
 pub fn ranked_thumbnail_urls(info: &serde_json::Value) -> Vec<String> {

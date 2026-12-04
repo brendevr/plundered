@@ -1,5 +1,11 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use eframe::egui::Rect;
+
+use crate::normalized::NormalizedImage;
+use crate::sanitize::song_stem;
 
 pub const NO_PLAYLIST: &str = "No Playlist";
 
@@ -12,14 +18,85 @@ pub enum SongState {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SongInfo {
+    pub title: String,
+    pub artist: Option<String>,
+    pub title_edited: bool,
+    pub artist_edited: bool,
+}
+
+impl SongInfo {
+    pub fn new(title: String, artist: Option<String>) -> Self {
+        Self {
+            title,
+            artist,
+            title_edited: false,
+            artist_edited: false,
+        }
+    }
+
+    pub fn edit_title(&mut self, text: &str) {
+        let title = text.trim();
+        if !title.is_empty() && title != self.title {
+            self.title = title.to_string();
+            self.title_edited = true;
+        }
+    }
+
+    pub fn edit_artist(&mut self, text: &str) {
+        let artist = Some(text.trim())
+            .filter(|artist| !artist.is_empty())
+            .map(String::from);
+        if artist != self.artist {
+            self.artist = artist;
+            self.artist_edited = true;
+        }
+    }
+
+    pub fn resolved(
+        &self,
+        downloaded_title: Option<String>,
+        downloaded_artist: Option<String>,
+    ) -> SongInfo {
+        let title = match downloaded_title {
+            Some(title) if !self.title_edited => title,
+            _ => self.title.clone(),
+        };
+        let artist = if self.artist_edited {
+            self.artist.clone()
+        } else {
+            downloaded_artist
+        };
+        SongInfo {
+            title,
+            artist,
+            ..self.clone()
+        }
+    }
+
+    pub fn file_stem(&self) -> String {
+        song_stem(&self.title, self.artist.as_deref())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Song {
     pub video_id: String,
-    pub title: String,
-    pub artist: Option<String>,
+    pub info: SongInfo,
     pub playlist: String,
-    pub crop: bool,
+    pub crop_rect: Rect,
+    pub custom_image: Option<Arc<NormalizedImage>>,
     pub state: SongState,
+}
+
+impl Song {
+    pub fn is_editable(&self) -> bool {
+        matches!(
+            self.state,
+            SongState::Idle | SongState::Queued | SongState::Failed
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +122,12 @@ pub struct Library {
 }
 
 impl Library {
-    pub fn add(&mut self, playlist: &str, entries: Vec<Entry>, crop: bool) -> usize {
+    pub fn add(
+        &mut self,
+        playlist: &str,
+        entries: Vec<Entry>,
+        initial_crop: impl Fn(&str) -> Rect,
+    ) -> usize {
         let mut added = 0;
         for entry in entries {
             let duplicate = self
@@ -56,11 +138,11 @@ impl Library {
                 continue;
             }
             self.songs.push(Song {
+                crop_rect: initial_crop(&entry.video_id),
+                custom_image: None,
                 video_id: entry.video_id,
-                title: entry.title,
-                artist: entry.artist,
+                info: SongInfo::new(entry.title, entry.artist),
                 playlist: playlist.to_string(),
-                crop,
                 state: SongState::Idle,
             });
             added += 1;

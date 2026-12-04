@@ -4,11 +4,13 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use crate::files;
-use crate::process::{self, ProcessSlot};
-use crate::thumbnails::{crop_square, decode_source};
+use eframe::egui::Rect;
 
-const JPEG_QUALITY: u8 = 92;
+use crate::crop;
+use crate::files;
+use crate::normalized::{self, NormalizedImage};
+use crate::process::{self, ProcessSlot};
+
 const FRONT_COVER: u32 = 3;
 const JPEG_MIME: &str = "image/jpeg";
 const COLOR_DEPTH: u32 = 24;
@@ -19,12 +21,20 @@ pub struct Cover {
     pub height: u32,
 }
 
-pub fn prepare(source: &[u8], crop: bool) -> Result<Cover, String> {
-    let image = decode_source(source).ok_or("Could not decode the thumbnail")?;
-    let image = if crop { crop_square(&image) } else { image };
-    let rgb = image.to_rgb8();
+pub fn prepare(source: &NormalizedImage, crop: Rect) -> Result<Cover, String> {
+    let (left, top, width, height) = crop::pixel_bounds(crop, source.width, source.height);
+    if (left, top, width, height) == (0, 0, source.width, source.height) {
+        return Ok(Cover {
+            jpeg: source.jpeg.clone(),
+            width: source.width,
+            height: source.height,
+        });
+    }
+    let image =
+        image::DynamicImage::ImageRgb8(source.decode().ok_or("Could not decode the thumbnail")?);
+    let rgb = image.crop_imm(left, top, width, height).to_rgb8();
     let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY)
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, normalized::JPEG_QUALITY)
         .encode_image(&rgb)
         .map_err(|error| format!("Could not encode the cover: {error}"))?;
     Ok(Cover {
@@ -78,8 +88,29 @@ pub fn ffmetadata(tags: &[(&str, &str)]) -> String {
     text
 }
 
-pub fn embed_arguments(opus: &Path, tags: &Path, output: &Path) -> Vec<OsString> {
+pub fn metadata_tags<'a>(
+    title: &'a str,
+    artist: Option<&'a str>,
+    picture: Option<&'a str>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut tags = vec![("TITLE", title)];
+    tags.extend(artist.map(|artist| ("ARTIST", artist)));
+    tags.extend(picture.map(|picture| ("METADATA_BLOCK_PICTURE", picture)));
+    tags
+}
+
+pub fn embed_arguments(
+    opus: &Path,
+    tags: &Path,
+    output: &Path,
+    clear_artist: bool,
+) -> Vec<OsString> {
     let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    let clear = if clear_artist {
+        words(&["-metadata", "ARTIST=", "-metadata:s:a", "ARTIST="])
+    } else {
+        Vec::new()
+    };
     [
         words(&["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]),
         vec![opus.as_os_str().to_os_string()],
@@ -89,14 +120,12 @@ pub fn embed_arguments(opus: &Path, tags: &Path, output: &Path) -> Vec<OsString>
             "-map",
             "0:a",
             "-map_metadata:s:a",
-            "0:s:a",
-            "-map_metadata:s:a",
             "1:g",
-            "-c",
-            "copy",
-            "-f",
-            "opus",
+            "-map_metadata:s:a",
+            "0:s:a",
         ]),
+        clear,
+        words(&["-c", "copy", "-f", "opus"]),
         vec![output.as_os_str().to_os_string()],
     ]
     .concat()
@@ -105,21 +134,22 @@ pub fn embed_arguments(opus: &Path, tags: &Path, output: &Path) -> Vec<OsString>
 pub fn embed(
     ffmpeg: &Path,
     opus: &Path,
-    source: &[u8],
-    crop: bool,
+    title: &str,
+    artist: Option<&str>,
+    cover: Option<&Cover>,
     process_slot: &ProcessSlot,
 ) -> Result<(), String> {
-    let cover = prepare(source, crop)?;
-    let picture = BASE64.encode(picture_block(&cover));
+    let picture = cover.map(|cover| BASE64.encode(picture_block(cover)));
     let tags_path = opus.with_extension("ffmetadata");
-    let output_path = opus.with_extension("cover.opus");
+    let output_path = opus.with_extension("tagged.opus");
     files::write(
         &tags_path,
-        ffmetadata(&[("METADATA_BLOCK_PICTURE", &picture)]).as_bytes(),
+        ffmetadata(&metadata_tags(title, artist, picture.as_deref())).as_bytes(),
     )?;
+    let arguments = embed_arguments(opus, &tags_path, &output_path, artist.is_none());
     let result = process_slot
-        .run(process::command(ffmpeg).args(embed_arguments(opus, &tags_path, &output_path)))
-        .map_err(|error| format!("ffmpeg could not embed the cover: {error}"))
+        .run(process::command(ffmpeg).args(arguments))
+        .map_err(|error| format!("ffmpeg could not write the tags: {error}"))
         .and_then(|()| files::rename(&output_path, opus));
     let _ = files::remove_file(&tags_path);
     if result.is_err() {

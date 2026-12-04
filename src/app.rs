@@ -1,37 +1,51 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::Duration;
 
 use eframe::egui::{self, Align, Align2, Color32, Id, Layout, RichText};
 
 use crate::console::{self, ConsoleHeight, ConsoleLog};
+use crate::crop::{self, AspectRatio, CropHandle};
 use crate::files;
 use crate::icons::{Icon, Icons};
 use crate::library::{Filter, Library, SongState, progress_text};
+use crate::normalized::{self, NormalizedImage};
 use crate::opener;
 use crate::process::ProcessSlot;
-use crate::sanitize::{sanitize_name, song_stem, unique_path};
+use crate::sanitize::{sanitize_name, unique_path};
 use crate::settings::Settings;
 use crate::style::{
     apply_spacing_scale, enlarge_everything, enlarge_widgets, menu_bar_style,
     scale_corner_radius_by, scale_margin_by, spaced, spaced_margin, spaced_symmetric_margin,
 };
-use crate::thumbnails::{Thumbnails, center_square_uv};
+use crate::thumbnails::Thumbnails;
 use crate::tools::{self, DependencyMessage, LogKind, ToolPaths};
 use crate::urlclean::{CleanUrl, clean_url};
-use crate::ytdlp::{self, DownloadJob, Downloaded, Fetched};
+use crate::ytdlp::{self, DownloadJob, Fetched, Saved};
 
 const SUCCESS_GREEN: Color32 = Color32::from_rgb(0x2e, 0xb8, 0x4b);
 const ERROR_RED: Color32 = Color32::from_rgb(0xe0, 0x40, 0x40);
 const DOWNLOAD_CONSOLE_HEIGHT: f32 = 220.0;
 const LARGE_CONTROL_SCALE: f32 = 1.25;
 const THUMBNAIL_HOVER_GROWTH: f32 = 0.1;
+const ROW_THUMBNAIL_HEIGHT: f32 = 45.0;
+const ROW_THUMBNAIL_ASPECT_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
+const PLACEHOLDER_ASPECT: f32 = 16.0 / 9.0;
+const CROP_GRAB_DISTANCE: f32 = 10.0;
+const CROP_HANDLE_SIZE: f32 = 9.0;
+const CHANGE_IMAGE_BUTTON_WIDTH: f32 = 170.0;
+const EDITOR_BUTTON_WIDTH: f32 = 110.0;
+const EDITOR_ROW_GAP: f32 = 16.0;
+const EDITOR_ASPECT_EXTRA_GAP: f32 = 8.0;
+const ASPECT_COMBO_WIDTH: f32 = 90.0;
+const PICKABLE_IMAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 const VIEWER_HEIGHT_FRACTION: f32 = 0.6;
 const HOME_LOGO_SIZE: f32 = 256.0;
 const CONTENT_WIDTH_FRACTION: f32 = 0.865;
 const MODAL_SCALE: f32 = 1.0625;
 const FETCH_PROGRESS_HEIGHT: f32 = 6.0;
+const UNKNOWN_ARTIST: &str = "Unknown Artist";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -109,13 +123,106 @@ impl AddPrompt {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InfoField {
+    Title,
+    Artist,
+}
+
+struct InlineEdit {
+    song_index: usize,
+    field: InfoField,
+    text: String,
+    focused: bool,
+}
+
+struct Viewer {
+    song_index: usize,
+    editor: Option<ImageEditor>,
+}
+
+struct ImageEditor {
+    image: Option<Arc<NormalizedImage>>,
+    crop_rect: egui::Rect,
+    aspect: AspectRatio,
+    top_toolbar_width: f32,
+    picked: bool,
+    drag: Option<(CropHandle, egui::Rect)>,
+    loading: Option<Receiver<Result<NormalizedImage, String>>>,
+    error: Option<String>,
+}
+
+impl ImageEditor {
+    fn pick_image(&mut self, context: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &PICKABLE_IMAGE_EXTENSIONS)
+            .pick_file()
+        else {
+            return;
+        };
+        let (sender, receiver) = channel();
+        let context = context.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(normalized::load_file(&path));
+            context.request_repaint();
+        });
+        self.loading = Some(receiver);
+        self.error = None;
+    }
+
+    fn poll_loading(&mut self) {
+        let Some(receiver) = &self.loading else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Could not load the image".into()),
+        };
+        self.loading = None;
+        match result {
+            Ok(image) => {
+                self.crop_rect = match self.aspect.ratio() {
+                    Some(ratio) => crop::largest_centered(ratio, image.width, image.height),
+                    None => crop::center_square(image.width, image.height),
+                };
+                self.image = Some(Arc::new(image));
+                self.picked = true;
+                self.drag = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn reset_crop(&mut self) {
+        self.drag = None;
+        self.aspect = AspectRatio::Square;
+        if let Some(image) = &self.image {
+            self.crop_rect = crop::center_square(image.width, image.height);
+        }
+    }
+
+    fn apply_aspect(&mut self) {
+        self.drag = None;
+        if let (Some(ratio), Some(image)) = (self.aspect.ratio(), &self.image) {
+            self.crop_rect = crop::with_aspect(self.crop_rect, ratio, image.width, image.height);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorOutcome {
+    Save,
+    Cancel,
+}
+
 struct PreferencesForm {
     folder: String,
     error: Option<String>,
 }
 
 struct ActiveDownload {
-    receiver: Receiver<Result<Downloaded, String>>,
+    receiver: Receiver<Result<Saved, String>>,
     process_slot: Arc<ProcessSlot>,
     work_directory: PathBuf,
     destination_directory: PathBuf,
@@ -148,7 +255,8 @@ pub struct PlunderedApp {
     download_console_open: bool,
     bulk_actions_height: f32,
     page_switcher_width: f32,
-    viewer: Option<usize>,
+    viewer: Option<Viewer>,
+    inline_edit: Option<InlineEdit>,
     system_theme_receiver: Option<Receiver<egui::Theme>>,
     system_theme: Option<egui::Theme>,
 }
@@ -182,13 +290,16 @@ fn modal_points(points: f32) -> f32 {
     points * MODAL_SCALE
 }
 
-fn show_modal(context: &egui::Context, name: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let style = context.global_style();
-    let mut frame = egui::Frame::popup(&style);
+fn modal_frame(style: &egui::Style) -> egui::Frame {
+    let mut frame = egui::Frame::popup(style);
     frame.inner_margin = scale_margin_by(frame.inner_margin, MODAL_SCALE);
     frame.corner_radius = scale_corner_radius_by(frame.corner_radius, MODAL_SCALE);
+    frame
+}
+
+fn show_modal(context: &egui::Context, name: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Modal::new(Id::unique(name))
-        .frame(frame)
+        .frame(modal_frame(&context.global_style()))
         .show(context, |ui| {
             enlarge_everything(ui.style_mut(), MODAL_SCALE);
             add_contents(ui);
@@ -239,6 +350,7 @@ impl PlunderedApp {
             bulk_actions_height: 0.0,
             page_switcher_width: 0.0,
             viewer: None,
+            inline_edit: None,
             system_theme_receiver: watch_system_theme(&creation_context.egui_ctx),
             system_theme: None,
         }
@@ -433,9 +545,15 @@ impl PlunderedApp {
                 .iter()
                 .all(|entry| thumbnails.is_finished(&entry.video_id));
             if all_finished {
-                let crop = prompt.crop;
+                let square = prompt.crop;
                 if let Some(fetched) = prompt.awaiting_thumbnails.take() {
-                    self.library.add(&fetched.playlist, fetched.entries, crop);
+                    self.library
+                        .add(&fetched.playlist, fetched.entries, |video_id| {
+                            thumbnails
+                                .source_image(video_id)
+                                .map(|image| crop::initial(image.width, image.height, square))
+                                .unwrap_or(egui::Rect::ZERO)
+                        });
                 }
                 self.add_prompt = None;
                 self.page = Page::Queue;
@@ -478,13 +596,18 @@ impl PlunderedApp {
         let work_directory = destination_directory.join(format!(".plundered-{}", song.video_id));
         let process_slot = Arc::new(ProcessSlot::default());
         let (sender, receiver) = channel();
-        self.download_log
-            .push(LogKind::Ok, format!("Downloading \"{}\"...", song.title));
+        self.download_log.push(
+            LogKind::Ok,
+            format!("Downloading \"{}\"...", song.info.title),
+        );
         let job = DownloadJob {
             video_id: song.video_id.clone(),
             work_directory: work_directory.clone(),
-            crop: song.crop,
-            thumbnail: self.thumbnails.source(&song.video_id),
+            info: song.info.clone(),
+            crop: song.crop_rect,
+            thumbnail: self
+                .thumbnails
+                .cover_source(&song.video_id, song.custom_image.as_ref()),
         };
         {
             let tools = self.tools.clone();
@@ -509,9 +632,8 @@ impl PlunderedApp {
         if let Some(download) = &self.download {
             if let Ok(result) = download.receiver.try_recv() {
                 let download = self.download.take().unwrap();
-                let finished = result.and_then(|downloaded| {
-                    self.place_file(&download.destination_directory, downloaded)
-                });
+                let finished = result
+                    .and_then(|saved| self.place_file(&download.destination_directory, saved));
                 if let Err(error) = files::remove_directory(&download.work_directory) {
                     self.download_log.push(LogKind::Error, error);
                 }
@@ -547,18 +669,13 @@ impl PlunderedApp {
     fn place_file(
         &mut self,
         destination_directory: &Path,
-        downloaded: Downloaded,
+        saved: Saved,
     ) -> Result<PathBuf, String> {
         let index = self.library.current().ok_or("no current song")?;
         let song = &mut self.library.songs[index];
-        song.artist = downloaded.artist();
-        if let Some(title) = downloaded.title {
-            song.title = title;
-        }
-        let source = downloaded.filepath.ok_or("no file")?;
-        let stem = song_stem(&song.title, song.artist.as_deref());
-        let target = unique_path(destination_directory, &stem, "opus");
-        files::rename(&source, &target)?;
+        song.info = saved.info;
+        let target = unique_path(destination_directory, &song.info.file_stem(), "opus");
+        files::rename(&saved.filepath, &target)?;
         Ok(target)
     }
 
@@ -714,10 +831,12 @@ impl PlunderedApp {
             SongState::Failed => (Icon::Failed, ERROR_RED),
         };
         let context = ui.ctx().clone();
-        let title = song.title.clone();
-        let artist = song.artist.clone();
+        let editable = song.is_editable();
         let state = song.state.clone();
-        let (video_id, crop) = (song.video_id.clone(), song.crop);
+        let image = self
+            .thumbnails
+            .song_image(&song.video_id, song.custom_image.as_ref());
+        let crop_rect = song.crop_rect;
 
         let mut retry = false;
         egui::Frame::group(ui.style())
@@ -728,7 +847,7 @@ impl PlunderedApp {
                     let status_icon = self.icons.tinted(&context, icon, 22.0, color);
                     ui.add_sized([24.0, 45.0], status_icon);
 
-                    self.row_thumbnail(ui, index, &video_id, crop);
+                    self.row_thumbnail(ui, index, image.as_ref(), crop_rect);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         match &state {
@@ -758,13 +877,8 @@ impl PlunderedApp {
                         }
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             ui.add_space(spaced(4.0));
-                            ui.add(egui::Label::new(RichText::new(&title).strong()).truncate());
-                            match &artist {
-                                Some(artist) => {
-                                    ui.add(egui::Label::new(artist.as_str()).truncate())
-                                }
-                                None => ui.label(RichText::new("Unknown Artist").weak()),
-                            };
+                            self.info_line(ui, index, InfoField::Title, editable);
+                            self.info_line(ui, index, InfoField::Artist, editable);
                         });
                     });
                 });
@@ -772,17 +886,126 @@ impl PlunderedApp {
         retry
     }
 
-    fn row_thumbnail(&mut self, ui: &mut egui::Ui, index: usize, video_id: &str, crop: bool) {
-        let size = if crop {
-            egui::vec2(45.0, 45.0)
-        } else {
-            egui::vec2(80.0, 45.0)
+    fn info_line(&mut self, ui: &mut egui::Ui, index: usize, field: InfoField, editable: bool) {
+        let editing = self
+            .inline_edit
+            .as_ref()
+            .is_some_and(|edit| edit.song_index == index && edit.field == field);
+        if editing && editable {
+            self.inline_text_edit(ui, field);
+            return;
+        }
+        if editing {
+            self.inline_edit = None;
+        }
+        let info = &self.library.songs[index].info;
+        let text = match (field, &info.artist) {
+            (InfoField::Title, _) => RichText::new(&info.title).strong(),
+            (InfoField::Artist, Some(artist)) => RichText::new(artist),
+            (InfoField::Artist, None) => RichText::new(UNKNOWN_ARTIST).weak(),
         };
-        let texture_id = self
-            .thumbnails
-            .get(video_id, crop)
-            .map(|texture| texture.id());
-        let Some(texture_id) = texture_id else {
+        if !editable {
+            ui.add(egui::Label::new(text).truncate());
+            return;
+        }
+        let highlight = ui.painter().add(egui::Shape::Noop);
+        let response = ui.add(
+            egui::Label::new(text)
+                .truncate()
+                .selectable(false)
+                .sense(egui::Sense::click()),
+        );
+        if response.hovered() {
+            let visuals = ui.visuals();
+            let area = response.rect.expand2(egui::vec2(3.0, 1.0));
+            let fill = visuals.widgets.hovered.weak_bg_fill;
+            let underline = egui::Stroke::new(1.0, visuals.weak_text_color());
+            ui.painter()
+                .set(highlight, egui::Shape::rect_filled(area, 3.0, fill));
+            ui.painter()
+                .hline(response.rect.x_range(), response.rect.bottom(), underline);
+        }
+        if response.on_hover_cursor(egui::CursorIcon::Text).clicked() {
+            let text = match field {
+                InfoField::Title => info.title.clone(),
+                InfoField::Artist => info.artist.clone().unwrap_or_default(),
+            };
+            self.commit_inline_edit();
+            self.inline_edit = Some(InlineEdit {
+                song_index: index,
+                field,
+                text,
+                focused: false,
+            });
+        }
+    }
+
+    fn inline_text_edit(&mut self, ui: &mut egui::Ui, field: InfoField) {
+        let Some(edit) = &mut self.inline_edit else {
+            return;
+        };
+        let text_edit = egui::TextEdit::singleline(&mut edit.text)
+            .desired_width(ui.available_width())
+            .margin(egui::Margin::symmetric(3, 1));
+        let text_edit = match field {
+            InfoField::Title => text_edit.text_color(ui.visuals().strong_text_color()),
+            InfoField::Artist => text_edit.hint_text(UNKNOWN_ARTIST),
+        };
+        let response = ui.add(text_edit);
+        if !edit.focused {
+            response.request_focus();
+            edit.focused = true;
+        } else if !response.has_focus() {
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.inline_edit = None;
+            } else {
+                self.commit_inline_edit();
+            }
+        }
+    }
+
+    fn commit_inline_edit(&mut self) {
+        let Some(edit) = self.inline_edit.take() else {
+            return;
+        };
+        let Some(song) = self
+            .library
+            .songs
+            .get_mut(edit.song_index)
+            .filter(|song| song.is_editable())
+        else {
+            return;
+        };
+        match edit.field {
+            InfoField::Title => song.info.edit_title(&edit.text),
+            InfoField::Artist => song.info.edit_artist(&edit.text),
+        }
+    }
+
+    fn row_thumbnail(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        image: Option<&Arc<NormalizedImage>>,
+        crop_rect: egui::Rect,
+    ) {
+        let aspect = if crop_rect.width() >= 1.0 && crop_rect.height() >= 1.0 {
+            crop_rect.aspect_ratio()
+        } else {
+            PLACEHOLDER_ASPECT
+        };
+        let size = egui::vec2(
+            ROW_THUMBNAIL_HEIGHT
+                * aspect.clamp(
+                    *ROW_THUMBNAIL_ASPECT_RANGE.start(),
+                    *ROW_THUMBNAIL_ASPECT_RANGE.end(),
+                ),
+            ROW_THUMBNAIL_HEIGHT,
+        );
+        let texture = image
+            .and_then(|image| self.thumbnails.row(index, image, crop_rect))
+            .map(|texture| (texture.id(), texture.aspect_ratio()));
+        let Some((texture_id, texture_aspect)) = texture else {
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             ui.painter()
                 .rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
@@ -794,44 +1017,81 @@ impl PlunderedApp {
             response.hovered(),
             0.12,
         );
+        let fitted = fit_inside(rect, texture_aspect);
         let painted_rect = egui::Rect::from_center_size(
-            rect.center(),
-            size * (1.0 + THUMBNAIL_HOVER_GROWTH * growth),
+            fitted.center(),
+            fitted.size() * (1.0 + THUMBNAIL_HOVER_GROWTH * growth),
         );
-        egui::Image::from_texture(egui::load::SizedTexture::new(texture_id, size))
+        egui::Image::from_texture(egui::load::SizedTexture::new(texture_id, fitted.size()))
             .corner_radius(3.0)
             .paint_at(ui, painted_rect);
         if response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
-            self.viewer = Some(index);
+            self.open_viewer(index);
         }
     }
 
-    fn thumbnail_viewer(&mut self, context: &egui::Context) {
-        let Some(index) = self.viewer else { return };
-        let song = &self.library.songs[index];
-        let (video_id, crop) = (song.video_id.clone(), song.crop);
-        let full = self
-            .thumbnails
-            .full(&video_id)
-            .map(|texture| (texture.id(), texture.resolution_vec2()));
-        let shown = match full {
-            Some((texture_id, size)) => {
-                let uv = if crop {
-                    center_square_uv(size.x, size.y)
-                } else {
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
-                };
-                let aspect = if crop { 1.0 } else { size.x / size.y };
-                Some((texture_id, uv, aspect))
+    fn open_viewer(&mut self, song_index: usize) {
+        let song = &self.library.songs[song_index];
+        let editor = song.is_editable().then(|| {
+            let image = self
+                .thumbnails
+                .song_image(&song.video_id, song.custom_image.as_ref());
+            let crop_rect = match &image {
+                Some(image) => crop::fitted(song.crop_rect, image.width, image.height),
+                None => song.crop_rect,
+            };
+            ImageEditor {
+                image,
+                crop_rect,
+                aspect: AspectRatio::matching(crop_rect),
+                top_toolbar_width: 0.0,
+                picked: false,
+                drag: None,
+                loading: None,
+                error: None,
             }
-            None => self.thumbnails.get(&video_id, crop).map(|texture| {
-                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                (texture.id(), uv, texture.aspect_ratio())
-            }),
+        });
+        self.viewer = Some(Viewer { song_index, editor });
+    }
+
+    fn thumbnail_viewer(&mut self, context: &egui::Context) {
+        let Some(viewer) = &mut self.viewer else {
+            return;
         };
+        let song_index = viewer.song_index;
+        if !self.library.songs[song_index].is_editable() {
+            viewer.editor = None;
+        }
+        if viewer.editor.is_some() {
+            self.image_editor(context);
+        } else {
+            self.read_only_viewer(context, song_index);
+        }
+    }
+
+    fn read_only_viewer(&mut self, context: &egui::Context, index: usize) {
+        let song = &self.library.songs[index];
+        let crop_rect = song.crop_rect;
+        let image = self
+            .thumbnails
+            .song_image(&song.video_id, song.custom_image.as_ref());
+        let full = image.as_ref().and_then(|image| {
+            let uv = crop::uv(crop_rect, image.width, image.height);
+            let aspect = crop::fitted(crop_rect, image.width, image.height).aspect_ratio();
+            self.thumbnails
+                .full(image)
+                .map(|texture| (texture.id(), uv, aspect))
+        });
+        let shown = full.or_else(|| {
+            let image = image.as_ref()?;
+            let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            self.thumbnails
+                .row(index, image, crop_rect)
+                .map(|texture| (texture.id(), full_uv, texture.aspect_ratio()))
+        });
 
         let screen = context.content_rect();
         let mut close = context.input(|input| input.key_pressed(egui::Key::Escape));
@@ -844,15 +1104,7 @@ impl PlunderedApp {
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(200));
                 match shown {
                     Some((texture_id, uv, aspect)) => {
-                        let mut height = rect.height() * VIEWER_HEIGHT_FRACTION;
-                        let max_width = rect.width() - spaced(32.0);
-                        if height * aspect > max_width {
-                            height = max_width / aspect;
-                        }
-                        let image_rect = egui::Rect::from_center_size(
-                            rect.center(),
-                            egui::vec2(height * aspect, height),
-                        );
+                        let image_rect = viewer_image_rect(rect, aspect);
                         egui::Image::from_texture(egui::load::SizedTexture::new(
                             texture_id,
                             image_rect.size(),
@@ -861,18 +1113,10 @@ impl PlunderedApp {
                         .corner_radius(6.0)
                         .paint_at(ui, image_rect);
                         if full.is_none() {
-                            let spinner_rect = egui::Rect::from_center_size(
-                                image_rect.center(),
-                                egui::Vec2::splat(32.0),
-                            );
-                            egui::Spinner::new().size(32.0).paint_at(ui, spinner_rect);
+                            paint_spinner(ui, image_rect.center());
                         }
                     }
-                    None => {
-                        let spinner_rect =
-                            egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(32.0));
-                        egui::Spinner::new().size(32.0).paint_at(ui, spinner_rect);
-                    }
+                    None => paint_spinner(ui, rect.center()),
                 }
                 if response.clicked() {
                     close = true;
@@ -881,6 +1125,186 @@ impl PlunderedApp {
         if close {
             self.viewer = None;
         }
+    }
+
+    fn image_editor(&mut self, context: &egui::Context) {
+        let Some(editor) = self
+            .viewer
+            .as_mut()
+            .and_then(|viewer| viewer.editor.as_mut())
+        else {
+            return;
+        };
+        editor.poll_loading();
+        let texture_id = editor
+            .image
+            .as_ref()
+            .and_then(|image| self.thumbnails.full(image).map(|texture| texture.id()));
+
+        let style = context.global_style();
+        let mut frame = modal_frame(&style);
+        frame.inner_margin.top = EDITOR_ROW_GAP as i8;
+        frame.inner_margin.bottom = EDITOR_ROW_GAP as i8;
+        let button_height = style.spacing.interact_size.y * LARGE_CONTROL_SCALE;
+        let aspect = editor.image.as_ref().map_or(PLACEHOLDER_ASPECT, |image| {
+            image.width as f32 / image.height as f32
+        });
+        let reserved = frame.inner_margin.sum()
+            + egui::vec2(
+                spaced(32.0),
+                spaced(32.0) + 2.0 * (button_height + EDITOR_ROW_GAP),
+            );
+        let image_size = editor_image_size(context.content_rect(), aspect, reserved);
+
+        let mut outcome = None;
+        let mut pick = false;
+        let modal = egui::Modal::new(Id::unique("thumbnail_viewer"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(200))
+            .show(context, |ui| {
+                enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
+                let loading = editor.loading.is_some();
+                let bottom_toolbar_width =
+                    3.0 * EDITOR_BUTTON_WIDTH + 2.0 * ui.spacing().item_spacing.x;
+                ui.set_width(
+                    image_size
+                        .x
+                        .max(editor.top_toolbar_width)
+                        .max(bottom_toolbar_width),
+                );
+                ui.spacing_mut().item_spacing.y = EDITOR_ROW_GAP;
+                ui.vertical_centered(|ui| {
+                    let top_toolbar = ui.allocate_ui_with_layout(
+                        egui::vec2(editor.top_toolbar_width, button_height),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let change = ui.add_enabled(
+                                !loading,
+                                egui::Button::new("Change Image")
+                                    .min_size(egui::vec2(CHANGE_IMAGE_BUTTON_WIDTH, button_height)),
+                            );
+                            if change.clicked() {
+                                pick = true;
+                            }
+                            ui.add_space(EDITOR_ASPECT_EXTRA_GAP);
+                            ui.add(egui::Label::new("Enforce Aspect Ratio:").selectable(false));
+                            let previous_aspect = editor.aspect;
+                            egui::ComboBox::from_id_salt("crop_aspect_ratio")
+                                .width(ASPECT_COMBO_WIDTH)
+                                .selected_text(editor.aspect.label())
+                                .show_ui(ui, |ui| {
+                                    for aspect in AspectRatio::ALL {
+                                        ui.selectable_value(
+                                            &mut editor.aspect,
+                                            aspect,
+                                            aspect.label(),
+                                        );
+                                    }
+                                });
+                            if editor.aspect != previous_aspect {
+                                editor.apply_aspect();
+                            }
+                        },
+                    );
+                    let measured_width = top_toolbar.response.rect.width();
+                    if (measured_width - editor.top_toolbar_width).abs() > 0.5 {
+                        editor.top_toolbar_width = measured_width;
+                        ui.ctx().request_discard("crop toolbar width changed");
+                    }
+
+                    let (image_rect, _) = ui.allocate_exact_size(image_size, egui::Sense::hover());
+                    match (editor.image.clone(), texture_id) {
+                        (Some(image), Some(texture_id)) => {
+                            crop_canvas(ui, editor, &image, texture_id, image_rect);
+                        }
+                        (Some(_), None) => paint_spinner(ui, image_rect.center()),
+                        (None, _) => {
+                            ui.painter()
+                                .rect_filled(image_rect, 6.0, ui.visuals().faint_bg_color);
+                            if !loading {
+                                ui.painter().text(
+                                    image_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "No Image",
+                                    egui::TextStyle::Body.resolve(ui.style()),
+                                    ui.visuals().weak_text_color(),
+                                );
+                            }
+                        }
+                    }
+                    if loading {
+                        paint_spinner(ui, image_rect.center());
+                    }
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(bottom_toolbar_width, button_height),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let button_size = egui::vec2(EDITOR_BUTTON_WIDTH, button_height);
+                            let save = ui.add_enabled(
+                                !loading,
+                                egui::Button::new("Save").min_size(button_size),
+                            );
+                            if save.clicked() {
+                                outcome = Some(EditorOutcome::Save);
+                            }
+                            let reset = ui.add_enabled(
+                                !loading && editor.image.is_some(),
+                                egui::Button::new("Reset").min_size(button_size),
+                            );
+                            if reset.clicked() {
+                                editor.reset_crop();
+                            }
+                            if ui
+                                .add(egui::Button::new("Cancel").min_size(button_size))
+                                .clicked()
+                            {
+                                outcome = Some(EditorOutcome::Cancel);
+                            }
+                        },
+                    );
+                });
+            });
+
+        if let Some(error) = &editor.error {
+            let panel = modal.response.rect;
+            context.layer_painter(modal.response.layer_id).text(
+                egui::pos2(panel.center().x, panel.top() - spaced(8.0)),
+                Align2::CENTER_BOTTOM,
+                error,
+                egui::TextStyle::Body.resolve(&style),
+                ERROR_RED,
+            );
+        }
+        if outcome.is_none() && !modal.any_popup_open && modal.should_close() {
+            outcome = Some(EditorOutcome::Cancel);
+        }
+        if pick {
+            editor.pick_image(context);
+        }
+        match outcome {
+            Some(EditorOutcome::Save) => self.save_editor(),
+            Some(EditorOutcome::Cancel) => self.viewer = None,
+            None => {}
+        }
+    }
+
+    fn save_editor(&mut self) {
+        let Some(Viewer {
+            song_index,
+            editor: Some(editor),
+        }) = self.viewer.take()
+        else {
+            return;
+        };
+        let song = &mut self.library.songs[song_index];
+        if !song.is_editable() || editor.image.is_none() {
+            return;
+        }
+        if editor.picked {
+            song.custom_image = editor.image;
+        }
+        song.crop_rect = editor.crop_rect;
     }
 
     fn bulk_actions_visible(&self) -> bool {
@@ -1295,6 +1719,155 @@ impl PlunderedApp {
             }
         }
     }
+}
+
+fn crop_canvas(
+    ui: &mut egui::Ui,
+    editor: &mut ImageEditor,
+    image: &NormalizedImage,
+    texture_id: egui::TextureId,
+    image_rect: egui::Rect,
+) {
+    let scale = image_rect.width() / image.width.max(1) as f32;
+    let to_screen = |crop_rect: egui::Rect| {
+        egui::Rect::from_min_max(
+            image_rect.min + crop_rect.min.to_vec2() * scale,
+            image_rect.min + crop_rect.max.to_vec2() * scale,
+        )
+    };
+    let response = ui.interact(
+        image_rect.expand(CROP_GRAB_DISTANCE),
+        Id::unique("crop_canvas"),
+        egui::Sense::click_and_drag(),
+    );
+    let (press_origin, pointer) =
+        ui.input(|input| (input.pointer.press_origin(), input.pointer.interact_pos()));
+    if response.drag_started() {
+        let crop_on_screen = to_screen(editor.crop_rect);
+        editor.drag = press_origin
+            .and_then(|origin| crop::handle_at(crop_on_screen, origin, CROP_GRAB_DISTANCE))
+            .map(|handle| (handle, editor.crop_rect));
+    }
+    if let (Some((handle, start)), Some(origin), Some(pointer)) =
+        (editor.drag, press_origin, pointer)
+    {
+        let delta = (pointer - origin) / scale;
+        editor.crop_rect = match editor.aspect.ratio() {
+            Some(ratio) => {
+                crop::dragged_with_aspect(start, handle, delta, ratio, image.width, image.height)
+            }
+            None => crop::dragged(start, handle, delta, image.width, image.height),
+        };
+    }
+    if response.drag_stopped() || !response.dragged() {
+        editor.drag = None;
+    }
+
+    let crop_on_screen = to_screen(editor.crop_rect);
+    let active = match editor.drag {
+        Some((handle, _)) => Some((handle, true)),
+        None => response
+            .hover_pos()
+            .and_then(|position| crop::handle_at(crop_on_screen, position, CROP_GRAB_DISTANCE))
+            .map(|handle| (handle, false)),
+    };
+    if let Some((handle, dragging)) = active {
+        ui.ctx().set_cursor_icon(handle.cursor(dragging));
+    }
+
+    egui::Image::from_texture(egui::load::SizedTexture::new(texture_id, image_rect.size()))
+        .paint_at(ui, image_rect);
+    let painter = ui.painter();
+    let dim = Color32::from_black_alpha(160);
+    let outside = [
+        egui::Rect::from_min_max(
+            image_rect.min,
+            egui::pos2(image_rect.max.x, crop_on_screen.min.y),
+        ),
+        egui::Rect::from_min_max(
+            egui::pos2(image_rect.min.x, crop_on_screen.max.y),
+            image_rect.max,
+        ),
+        egui::Rect::from_min_max(
+            egui::pos2(image_rect.min.x, crop_on_screen.min.y),
+            egui::pos2(crop_on_screen.min.x, crop_on_screen.max.y),
+        ),
+        egui::Rect::from_min_max(
+            egui::pos2(crop_on_screen.max.x, crop_on_screen.min.y),
+            egui::pos2(image_rect.max.x, crop_on_screen.max.y),
+        ),
+    ];
+    for area in outside {
+        if area.is_positive() {
+            painter.rect_filled(area, 0.0, dim);
+        }
+    }
+    painter.rect_stroke(
+        crop_on_screen,
+        0.0,
+        egui::Stroke::new(1.5, Color32::WHITE),
+        egui::StrokeKind::Middle,
+    );
+    let (left, right, top, bottom) = (
+        crop_on_screen.min.x,
+        crop_on_screen.max.x,
+        crop_on_screen.min.y,
+        crop_on_screen.max.y,
+    );
+    let center = crop_on_screen.center();
+    let handle_points = [
+        egui::pos2(left, top),
+        egui::pos2(center.x, top),
+        egui::pos2(right, top),
+        egui::pos2(right, center.y),
+        egui::pos2(right, bottom),
+        egui::pos2(center.x, bottom),
+        egui::pos2(left, bottom),
+        egui::pos2(left, center.y),
+    ];
+    for point in handle_points {
+        painter.rect(
+            egui::Rect::from_center_size(point, egui::Vec2::splat(CROP_HANDLE_SIZE)),
+            1.5,
+            Color32::WHITE,
+            egui::Stroke::new(1.0, Color32::from_black_alpha(160)),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+fn fit_inside(area: egui::Rect, aspect: f32) -> egui::Rect {
+    let size = if aspect >= area.aspect_ratio() {
+        egui::vec2(area.width(), area.width() / aspect)
+    } else {
+        egui::vec2(area.height() * aspect, area.height())
+    };
+    egui::Rect::from_center_size(area.center(), size)
+}
+
+fn editor_image_size(screen: egui::Rect, aspect: f32, reserved: egui::Vec2) -> egui::Vec2 {
+    let mut height = (screen.height() * VIEWER_HEIGHT_FRACTION)
+        .min(screen.height() - reserved.y)
+        .max(1.0);
+    let max_width = (screen.width() - reserved.x).max(1.0);
+    if height * aspect > max_width {
+        height = max_width / aspect;
+    }
+    egui::vec2(height * aspect, height)
+}
+
+fn viewer_image_rect(screen: egui::Rect, aspect: f32) -> egui::Rect {
+    let mut height = screen.height() * VIEWER_HEIGHT_FRACTION;
+    let max_width = screen.width() - spaced(32.0);
+    if height * aspect > max_width {
+        height = max_width / aspect;
+    }
+    egui::Rect::from_center_size(screen.center(), egui::vec2(height * aspect, height))
+}
+
+fn paint_spinner(ui: &egui::Ui, center: egui::Pos2) {
+    let spinner_rect = egui::Rect::from_center_size(center, egui::Vec2::splat(32.0));
+    egui::Spinner::new().size(32.0).paint_at(ui, spinner_rect);
 }
 
 fn to_groups(groups: Vec<(String, Vec<usize>)>) -> Vec<(Option<String>, Vec<usize>)> {
