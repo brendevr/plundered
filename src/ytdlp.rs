@@ -1,12 +1,14 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
+use crate::console::LineSplitter;
 use crate::library::{Entry, NO_PLAYLIST};
-use crate::tools::ToolPaths;
+use crate::tools::{LogKind, ToolPaths};
 
 fn base_command(tools: &ToolPaths) -> Command {
     let mut command = Command::new(&tools.yt_dlp);
@@ -117,6 +119,11 @@ pub struct Downloaded {
     pub artist: Option<String>,
 }
 
+const CROP_TO_PNG_POSTPROCESSOR: &str = "FFmpegThumbnailsConvertor:format=png;when=before_dl";
+const CROP_THUMBNAIL_ARGUMENTS: &str =
+    r"ThumbnailsConvertor+ffmpeg_o:-vf 'crop=min(iw\,ih):min(iw\,ih)' -qmin 1 -q:v 1";
+
+const PRINT_PREFIX: &str = "PLUNDERED_";
 const PATH_PREFIX: &str = "PLUNDERED_PATH ";
 const TITLE_PREFIX: &str = "PLUNDERED_TITLE ";
 const ARTIST_PREFIX: &str = "PLUNDERED_ARTIST ";
@@ -149,16 +156,24 @@ pub fn download_arguments(video_id: &str, work_directory: &Path, crop: bool) -> 
         "--audio-format",
         "opus",
         "--embed-thumbnail",
-        "--convert-thumbnails",
-        "jpg",
     ]
     .iter()
     .map(|argument| argument.to_string())
     .collect();
     if crop {
-        arguments.push("--ppa".into());
-        arguments
-            .push("ThumbnailsConvertor+ffmpeg_o:-c:v mjpeg -qmin 1 -q:v 1 -vf crop=ih:ih".into());
+        arguments.extend(
+            [
+                "--use-postprocessor",
+                CROP_TO_PNG_POSTPROCESSOR,
+                "--convert-thumbnails",
+                "jpg",
+                "--ppa",
+                CROP_THUMBNAIL_ARGUMENTS,
+            ]
+            .map(String::from),
+        );
+    } else {
+        arguments.extend(["--convert-thumbnails", "jpg"].map(String::from));
     }
     arguments.extend([
         "-P".into(),
@@ -183,6 +198,7 @@ pub fn download(
     work_directory: &Path,
     crop: bool,
     child_slot: &Arc<Mutex<Option<Child>>>,
+    log: Sender<(LogKind, String)>,
 ) -> Result<Downloaded, String> {
     std::fs::create_dir_all(work_directory)
         .map_err(|error| format!("{}: {error}", work_directory.display()))?;
@@ -196,20 +212,33 @@ pub fn download(
     let stderr = child.stderr.take();
     *child_slot.lock().unwrap() = Some(child);
 
+    let stderr_log = log.clone();
     let stderr_thread = std::thread::spawn(move || {
         let mut text = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_string(&mut text);
+        if let Some(stderr) = stderr {
+            read_lines(stderr, |line| {
+                let kind = if line.starts_with("ERROR") {
+                    LogKind::Error
+                } else {
+                    LogKind::Dim
+                };
+                text.push_str(&line);
+                text.push('\n');
+                let _ = stderr_log.send((kind, line));
+            });
         }
         text
     });
 
     let mut result = Downloaded::default();
     if let Some(stdout) = stdout {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            parse_print_line(&line, &mut result);
-        }
+        read_lines(stdout, |line| {
+            if line.starts_with(PRINT_PREFIX) {
+                parse_print_line(&line, &mut result);
+            } else {
+                let _ = log.send((LogKind::Info, line));
+            }
+        });
     }
     let stderr_text = stderr_thread.join().unwrap_or_default();
 
@@ -227,4 +256,19 @@ pub fn download(
         return Err("yt-dlp did not report the downloaded file".into());
     }
     Ok(result)
+}
+
+fn read_lines(mut reader: impl Read, mut on_line: impl FnMut(String)) {
+    let mut splitter = LineSplitter::default();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => splitter
+                .push(&buffer[..count])
+                .into_iter()
+                .for_each(&mut on_line),
+        }
+    }
+    splitter.finish().into_iter().for_each(on_line);
 }

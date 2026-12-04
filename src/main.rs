@@ -1,11 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(target_os = "linux")]
+mod color_scheme;
+mod console;
 mod icons;
 mod library;
 mod net;
 mod sanitize;
 mod settings;
+mod style;
 mod thumbnails;
 mod tools;
 mod urlclean;

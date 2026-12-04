@@ -138,6 +138,10 @@ impl Library {
         }
     }
 
+    pub fn queue_active(&self) -> bool {
+        self.current.is_some() || !self.queue.is_empty()
+    }
+
     pub fn queued_view(&self) -> Vec<usize> {
         self.current
             .iter()

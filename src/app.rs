@@ -1,22 +1,32 @@
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eframe::egui::{self, Align, Color32, Id, Layout, RichText};
+use eframe::egui::{self, Align, Align2, Color32, Id, Layout, RichText};
 
+use crate::console::{self, ConsoleHeight, ConsoleLog};
 use crate::icons::{Icon, Icons};
 use crate::library::{Filter, Library, SongState, progress_text};
 use crate::sanitize::{sanitize_name, song_stem, unique_path};
 use crate::settings::Settings;
-use crate::thumbnails::Thumbnails;
+use crate::style::{
+    apply_spacing_scale, enlarge_widgets, menu_bar_style, spaced, spaced_margin,
+    spaced_symmetric_margin,
+};
+use crate::thumbnails::{Thumbnails, center_square_uv};
 use crate::tools::{self, DependencyMessage, LogKind, ToolPaths};
 use crate::urlclean::{CleanUrl, clean_url};
 use crate::ytdlp::{self, Downloaded, Fetched};
 
 const SUCCESS_GREEN: Color32 = Color32::from_rgb(0x2e, 0xb8, 0x4b);
 const ERROR_RED: Color32 = Color32::from_rgb(0xe0, 0x40, 0x40);
+const WINDOW_STORAGE_KEY: &str = "window";
+const DOWNLOAD_CONSOLE_HEIGHT: f32 = 220.0;
+const LARGE_CONTROL_SCALE: f32 = 1.25;
+const THUMBNAIL_HOVER_GROWTH: f32 = 0.1;
+const VIEWER_HEIGHT_FRACTION: f32 = 0.6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -125,9 +135,35 @@ pub struct PlunderedApp {
 
     download: Option<ActiveDownload>,
     download_failure_check: Option<Receiver<bool>>,
+    download_log: ConsoleLog,
+    download_log_sender: Sender<(LogKind, String)>,
+    download_log_receiver: Receiver<(LogKind, String)>,
+    download_console_open: bool,
+    bulk_actions_height: f32,
+    page_switcher_width: f32,
+    viewer: Option<usize>,
 
     minimized: bool,
-    restore_minimized: bool,
+    unminimized_window_settings: Option<String>,
+
+    system_theme_receiver: Option<Receiver<egui::Theme>>,
+    system_theme: Option<egui::Theme>,
+}
+
+#[cfg(target_os = "linux")]
+fn watch_system_theme(context: &egui::Context) -> Option<Receiver<egui::Theme>> {
+    let (sender, receiver) = channel();
+    let context = context.clone();
+    crate::color_scheme::watch(move |theme| {
+        let _ = sender.send(theme);
+        context.request_repaint();
+    });
+    Some(receiver)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn watch_system_theme(_context: &egui::Context) -> Option<Receiver<egui::Theme>> {
+    None
 }
 
 fn spawn_online_check() -> Receiver<bool> {
@@ -140,10 +176,16 @@ fn spawn_online_check() -> Receiver<bool> {
 
 impl PlunderedApp {
     pub fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
-        let restore_minimized = creation_context
+        let unminimized_window_settings = creation_context
             .storage
-            .and_then(|storage| storage.get_string("minimized"))
-            .is_some_and(|value| value == "true");
+            .and_then(|storage| storage.get_string(WINDOW_STORAGE_KEY));
+        creation_context
+            .egui_ctx
+            .set_theme(egui::ThemePreference::System);
+        creation_context
+            .egui_ctx
+            .all_styles_mut(apply_spacing_scale);
+        let (download_log_sender, download_log_receiver) = channel();
         Self {
             settings: Settings::load(),
             tools: tools::tool_paths(),
@@ -163,8 +205,17 @@ impl PlunderedApp {
             allow_close: false,
             download: None,
             download_failure_check: None,
+            download_log: ConsoleLog::default(),
+            download_log_sender,
+            download_log_receiver,
+            download_console_open: false,
+            bulk_actions_height: 0.0,
+            page_switcher_width: 0.0,
+            viewer: None,
             minimized: false,
-            restore_minimized,
+            unminimized_window_settings,
+            system_theme_receiver: watch_system_theme(&creation_context.egui_ctx),
+            system_theme: None,
         }
     }
 
@@ -358,6 +409,9 @@ impl PlunderedApp {
         match result {
             Ok(fetched) => {
                 let crop = prompt.crop;
+                for entry in &fetched.entries {
+                    self.thumbnails.prefetch(&entry.video_id);
+                }
                 self.library.add(&fetched.playlist, fetched.entries, crop);
                 self.add_prompt = None;
                 self.page = Page::Queue;
@@ -375,12 +429,15 @@ impl PlunderedApp {
         let work_directory = destination_directory.join(format!(".plundered-{}", song.video_id));
         let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let (sender, receiver) = channel();
+        self.download_log
+            .push(LogKind::Ok, format!("Downloading \"{}\"...", song.title));
         {
             let tools = self.tools.clone();
             let video_id = song.video_id.clone();
             let crop = song.crop;
             let work_directory = work_directory.clone();
             let child = Arc::clone(&child);
+            let log = self.download_log_sender.clone();
             std::thread::spawn(move || {
                 let _ = sender.send(ytdlp::download(
                     &tools,
@@ -388,6 +445,7 @@ impl PlunderedApp {
                     &work_directory,
                     crop,
                     &child,
+                    log,
                 ));
             });
         }
@@ -400,6 +458,9 @@ impl PlunderedApp {
     }
 
     fn poll_download(&mut self) {
+        while let Ok((kind, line)) = self.download_log_receiver.try_recv() {
+            self.download_log.push(kind, line);
+        }
         if let Some(download) = &self.download {
             if let Ok(result) = download.receiver.try_recv() {
                 let download = self.download.take().unwrap();
@@ -408,8 +469,15 @@ impl PlunderedApp {
                 });
                 remove_directory_retrying(&download.work_directory);
                 match finished {
-                    Ok(path) => self.library.finish_current(path),
-                    Err(_) => self.download_failure_check = Some(spawn_online_check()),
+                    Ok(path) => {
+                        self.download_log
+                            .push(LogKind::Ok, format!("Saved {}", path.display()));
+                        self.library.finish_current(path);
+                    }
+                    Err(error) => {
+                        self.download_log.push(LogKind::Error, error);
+                        self.download_failure_check = Some(spawn_online_check());
+                    }
                 }
             }
         }
@@ -448,7 +516,7 @@ impl PlunderedApp {
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
+        egui::MenuBar::new().style(menu_bar_style).ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("Preferences").clicked() {
                     self.preferences = Some(PreferencesForm {
@@ -464,14 +532,32 @@ impl PlunderedApp {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
+        let full_width = ui.available_rect_before_wrap().x_range();
+        let add_music = ui.horizontal(|ui| {
             if ui.button("Add Music").clicked() {
                 self.add_prompt = Some(AddPrompt::new());
             }
-            ui.separator();
-            ui.selectable_value(&mut self.page, Page::Home, "Home");
-            ui.selectable_value(&mut self.page, Page::Queue, "Queue");
         });
+        let row = egui::Rect::from_x_y_ranges(full_width, add_music.response.rect.y_range());
+        let switcher_rect = egui::Rect::from_center_size(
+            row.center(),
+            egui::vec2(self.page_switcher_width, row.height()),
+        );
+        let switcher = ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(switcher_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.selectable_value(&mut self.page, Page::Home, "Home");
+                ui.selectable_value(&mut self.page, Page::Queue, "Queue");
+            },
+        );
+        let measured_width = switcher.response.rect.width();
+        if (measured_width - self.page_switcher_width).abs() > 0.5 {
+            self.page_switcher_width = measured_width;
+            ui.ctx().request_discard("center the page switcher");
+        }
     }
 
     fn home_page(&mut self, ui: &mut egui::Ui) {
@@ -480,15 +566,15 @@ impl PlunderedApp {
         ui.vertical_centered(|ui| {
             let logo = self.icons.logo(ui.ctx(), 128.0);
             ui.add(logo);
-            ui.add_space(16.0);
+            ui.add_space(spaced(16.0));
             ui.label(RichText::new("Download Music").size(28.0).strong());
-            ui.add_space(4.0);
+            ui.add_space(spaced(4.0));
             ui.label(
                 RichText::new("Add some music to get started.")
                     .size(15.0)
                     .weak(),
             );
-            ui.add_space(16.0);
+            ui.add_space(spaced(16.0));
             if ui.button(RichText::new("Add Music").size(16.0)).clicked() {
                 self.add_prompt = Some(AddPrompt::new());
             }
@@ -497,30 +583,12 @@ impl PlunderedApp {
 
     fn queue_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
             ui.selectable_value(&mut self.tab, Tab::Fetched, "Fetched");
             ui.selectable_value(&mut self.tab, Tab::Queued, "Queued");
             ui.selectable_value(&mut self.tab, Tab::Downloaded, "Downloaded");
             ui.selectable_value(&mut self.tab, Tab::Failed, "Failed");
         });
-        if self.tab == Tab::Fetched {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(self.library.can_retry_all(), egui::Button::new("Retry All"))
-                    .clicked()
-                {
-                    self.library.retry_all();
-                }
-                if ui
-                    .add_enabled(
-                        self.library.can_download_all(),
-                        egui::Button::new("Download All"),
-                    )
-                    .clicked()
-                {
-                    self.library.download_all();
-                }
-            });
-        }
         ui.separator();
 
         let groups: Vec<(Option<String>, Vec<usize>)> = match self.tab {
@@ -549,16 +617,19 @@ impl PlunderedApp {
                 for (group_index, (name, items)) in groups.iter().enumerate() {
                     if let Some(name) = name {
                         if group_index > 0 {
-                            ui.add_space(10.0);
+                            ui.add_space(spaced(10.0));
                         }
                         ui.label(RichText::new(name).strong().size(16.0));
-                        ui.add_space(2.0);
+                        ui.add_space(spaced(2.0));
                     }
                     for &index in items {
                         if self.song_row(ui, index) {
                             retry = Some(index);
                         }
                     }
+                }
+                if self.bulk_actions_visible() {
+                    ui.add_space(self.bulk_actions_height);
                 }
             });
         if let Some(index) = retry {
@@ -583,71 +654,236 @@ impl PlunderedApp {
         let (video_id, crop) = (song.video_id.clone(), song.crop);
 
         let mut retry = false;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let status_icon = self.icons.tinted(&context, icon, 22.0, color);
-                ui.add_sized([24.0, 45.0], status_icon);
+        egui::Frame::group(ui.style())
+            .inner_margin(spaced_margin(6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let status_icon = self.icons.tinted(&context, icon, 22.0, color);
+                    ui.add_sized([24.0, 45.0], status_icon);
 
-                let size = if crop {
-                    egui::vec2(45.0, 45.0)
-                } else {
-                    egui::vec2(80.0, 45.0)
-                };
-                match self.thumbnails.get(&video_id, crop) {
-                    Some(texture) => {
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                            texture.id(),
-                            size,
-                        )));
-                    }
-                    None => {
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
-                    }
-                }
+                    self.row_thumbnail(ui, index, &video_id, crop);
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    match &state {
-                        SongState::Downloaded(path) => {
-                            let play_icon = self.icons.image(&context, Icon::Play, 20.0);
-                            let play_button =
-                                egui::Button::image(play_icon).image_tint_follows_text_color(true);
-                            if ui.add(play_button).on_hover_text("Play").clicked() {
-                                open_file(path);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match &state {
+                            SongState::Downloaded(path) => {
+                                let play_icon = self.icons.image(&context, Icon::Play, 20.0);
+                                let play_button = egui::Button::image(play_icon)
+                                    .image_tint_follows_text_color(true);
+                                if ui.add(play_button).on_hover_text("Play").clicked() {
+                                    open_file(path);
+                                }
                             }
-                        }
-                        SongState::Failed => {
-                            let text =
-                                RichText::new("Error: Failed to download song. Click to retry.")
-                                    .color(ERROR_RED);
-                            let retry_icon =
-                                self.icons.tinted(&context, Icon::Retry, 16.0, ERROR_RED);
-                            if ui
-                                .add(egui::Button::image_and_text(retry_icon, text))
-                                .clicked()
-                            {
-                                retry = true;
+                            SongState::Failed => {
+                                let text = RichText::new(
+                                    "Error: Failed to download song. Click to retry.",
+                                )
+                                .color(ERROR_RED);
+                                let retry_icon =
+                                    self.icons.tinted(&context, Icon::Retry, 16.0, ERROR_RED);
+                                if ui
+                                    .add(egui::Button::image_and_text(retry_icon, text))
+                                    .clicked()
+                                {
+                                    retry = true;
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.add_space(4.0);
-                        ui.add(egui::Label::new(RichText::new(&title).strong()).truncate());
-                        match &artist {
-                            Some(artist) => ui.add(egui::Label::new(artist.as_str()).truncate()),
-                            None => ui.label(RichText::new("Unknown Artist").weak()),
-                        };
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.add_space(spaced(4.0));
+                            ui.add(egui::Label::new(RichText::new(&title).strong()).truncate());
+                            match &artist {
+                                Some(artist) => {
+                                    ui.add(egui::Label::new(artist.as_str()).truncate())
+                                }
+                                None => ui.label(RichText::new("Unknown Artist").weak()),
+                            };
+                        });
                     });
                 });
             });
-        });
         retry
     }
 
-    fn progress_bar(&self, ui: &mut egui::Ui) {
+    fn row_thumbnail(&mut self, ui: &mut egui::Ui, index: usize, video_id: &str, crop: bool) {
+        let size = if crop {
+            egui::vec2(45.0, 45.0)
+        } else {
+            egui::vec2(80.0, 45.0)
+        };
+        let texture_id = self
+            .thumbnails
+            .get(video_id, crop)
+            .map(|texture| texture.id());
+        let Some(texture_id) = texture_id else {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
+            return;
+        };
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let growth = ui.ctx().animate_bool_with_time(
+            Id::unique(("thumbnail_hover", index)),
+            response.hovered(),
+            0.12,
+        );
+        let painted_rect = egui::Rect::from_center_size(
+            rect.center(),
+            size * (1.0 + THUMBNAIL_HOVER_GROWTH * growth),
+        );
+        egui::Image::from_texture(egui::load::SizedTexture::new(texture_id, size))
+            .corner_radius(3.0)
+            .paint_at(ui, painted_rect);
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.viewer = Some(index);
+        }
+    }
+
+    fn thumbnail_viewer(&mut self, context: &egui::Context) {
+        let Some(index) = self.viewer else { return };
+        let song = &self.library.songs[index];
+        let (video_id, crop) = (song.video_id.clone(), song.crop);
+        let full = self
+            .thumbnails
+            .full(&video_id)
+            .map(|texture| (texture.id(), texture.resolution_vec2()));
+        let shown = match full {
+            Some((texture_id, size)) => {
+                let uv = if crop {
+                    center_square_uv(size.x, size.y)
+                } else {
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+                };
+                let aspect = if crop { 1.0 } else { size.x / size.y };
+                Some((texture_id, uv, aspect))
+            }
+            None => self.thumbnails.get(&video_id, crop).map(|texture| {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                (texture.id(), uv, texture.aspect_ratio())
+            }),
+        };
+
+        let screen = context.content_rect();
+        let mut close = context.input(|input| input.key_pressed(egui::Key::Escape));
+        egui::Area::new(Id::unique("thumbnail_viewer"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(context, |ui| {
+                let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(200));
+                match shown {
+                    Some((texture_id, uv, aspect)) => {
+                        let mut height = rect.height() * VIEWER_HEIGHT_FRACTION;
+                        let max_width = rect.width() - spaced(32.0);
+                        if height * aspect > max_width {
+                            height = max_width / aspect;
+                        }
+                        let image_rect = egui::Rect::from_center_size(
+                            rect.center(),
+                            egui::vec2(height * aspect, height),
+                        );
+                        egui::Image::from_texture(egui::load::SizedTexture::new(
+                            texture_id,
+                            image_rect.size(),
+                        ))
+                        .uv(uv)
+                        .corner_radius(6.0)
+                        .paint_at(ui, image_rect);
+                        if full.is_none() {
+                            let spinner_rect = egui::Rect::from_center_size(
+                                image_rect.center(),
+                                egui::Vec2::splat(32.0),
+                            );
+                            egui::Spinner::new().size(32.0).paint_at(ui, spinner_rect);
+                        }
+                    }
+                    None => {
+                        let spinner_rect =
+                            egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(32.0));
+                        egui::Spinner::new().size(32.0).paint_at(ui, spinner_rect);
+                    }
+                }
+                if response.clicked() {
+                    close = true;
+                }
+            });
+        if close {
+            self.viewer = None;
+        }
+    }
+
+    fn bulk_actions_visible(&self) -> bool {
+        self.page == Page::Queue && self.tab == Tab::Fetched
+    }
+
+    fn bulk_actions(&mut self, context: &egui::Context, center_x: f32, bottom: f32) {
+        let response = egui::Area::new(Id::unique("bulk_actions"))
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(egui::pos2(center_x, bottom - spaced(12.0)))
+            .show(context, |ui| {
+                let visuals = ui.visuals();
+                let shadow_alpha = if visuals.dark_mode { 110 } else { 45 };
+                egui::Frame::new()
+                    .fill(visuals.window_fill)
+                    .stroke(visuals.window_stroke)
+                    .corner_radius(14.0)
+                    .inner_margin(spaced_symmetric_margin(14, 10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(shadow_alpha),
+                    })
+                    .show(ui, |ui| {
+                        enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
+                        ui.horizontal(|ui| {
+                            let retry_all = egui::Button::new("Retry All");
+                            if ui
+                                .add_enabled(self.library.can_retry_all(), retry_all)
+                                .clicked()
+                            {
+                                self.library.retry_all();
+                            }
+                            let download_all = egui::Button::new("Download All");
+                            if ui
+                                .add_enabled(self.library.can_download_all(), download_all)
+                                .clicked()
+                            {
+                                self.library.download_all();
+                            }
+                        });
+                    });
+            });
+        self.bulk_actions_height = response.response.rect.height() + spaced(12.0);
+    }
+
+    fn download_status(&mut self, ui: &mut egui::Ui) {
+        let openness = ui.ctx().animate_bool_with_time(
+            Id::unique("download_console"),
+            self.download_console_open,
+            0.2,
+        );
+        if openness > 0.0 {
+            ui.add_space(spaced(6.0));
+            console::show(
+                ui,
+                self.download_log.lines(),
+                ConsoleHeight::Exactly(DOWNLOAD_CONSOLE_HEIGHT * openness),
+            );
+        }
+        ui.add_space(spaced(4.0));
+        if self.progress_bar(ui).clicked() {
+            self.download_console_open = !self.download_console_open;
+        }
+        ui.add_space(spaced(4.0));
+    }
+
+    fn progress_bar(&self, ui: &mut egui::Ui) -> egui::Response {
         let total = self.library.songs.len();
         let done = self.library.downloaded_count();
         let fraction = if total == 0 {
@@ -655,9 +891,45 @@ impl PlunderedApp {
         } else {
             done as f32 / total as f32
         };
-        ui.add_space(4.0);
-        ui.add(egui::ProgressBar::new(fraction).text(progress_text(done, total)));
-        ui.add_space(4.0);
+        let height = ui.spacing().interact_size.y;
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::click(),
+        );
+        let visuals = ui.visuals();
+        let corner_radius = height / 2.0;
+        let painter = ui.painter();
+        painter.rect_filled(rect, corner_radius, visuals.extreme_bg_color);
+        if fraction > 0.0 {
+            let mut filled = rect;
+            filled.set_width(rect.width() * fraction);
+            painter
+                .with_clip_rect(filled.intersect(painter.clip_rect()))
+                .rect_filled(rect, corner_radius, visuals.selection.bg_fill);
+        }
+        if response.hovered() {
+            painter.rect_stroke(
+                rect,
+                corner_radius,
+                visuals.widgets.hovered.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            progress_text(done, total),
+            egui::TextStyle::Body.resolve(ui.style()),
+            visuals.strong_text_color(),
+        );
+        let hint = if self.download_console_open {
+            "Hide download output"
+        } else {
+            "Show download output"
+        };
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(hint)
     }
 
     fn modals(&mut self, context: &egui::Context) {
@@ -683,9 +955,9 @@ impl PlunderedApp {
         egui::Modal::new(Id::unique("no_internet")).show(context, |ui| {
             ui.set_width(340.0);
             ui.vertical_centered(|ui| {
-                ui.add_space(6.0);
+                ui.add_space(spaced(6.0));
                 ui.label(RichText::new("You'll need internet access to use this app.").size(15.0));
-                ui.add_space(10.0);
+                ui.add_space(spaced(10.0));
                 if no_internet.checking.is_some() {
                     ui.add_enabled(false, egui::Button::new("Retry"));
                     ui.spinner();
@@ -710,14 +982,16 @@ impl PlunderedApp {
                     .size(16.0)
                     .strong(),
             );
-            ui.add_space(6.0);
+            ui.add_space(spaced(6.0));
             ui.add(egui::ProgressBar::new(job.progress).show_percentage());
-            ui.add_space(6.0);
+            ui.add_space(spaced(6.0));
             egui::CollapsingHeader::new("Console output")
                 .default_open(false)
-                .show(ui, |ui| console(ui, &job.log));
+                .show(ui, |ui| {
+                    console::show(ui, &job.log, ConsoleHeight::UpTo(200.0))
+                });
             if let Some(error) = &job.failed {
-                ui.add_space(6.0);
+                ui.add_space(spaced(6.0));
                 ui.colored_label(ERROR_RED, format!("Error: {error}"));
                 if job.failure_check.is_none() {
                     ui.horizontal(|ui| {
@@ -749,7 +1023,7 @@ impl PlunderedApp {
         egui::Modal::new(Id::unique("quit")).show(context, |ui| {
             ui.set_width(340.0);
             ui.label("Downloads are still in progress. Quit anyway?");
-            ui.add_space(8.0);
+            ui.add_space(spaced(8.0));
             ui.horizontal(|ui| {
                 quit = ui.button("Quit").clicked();
                 cancel = ui.button("Cancel").clicked();
@@ -774,7 +1048,7 @@ impl PlunderedApp {
         egui::Modal::new(Id::unique("question")).show(context, |ui| {
             ui.set_width(380.0);
             ui.label("This link is a song inside a playlist. What would you like to add?");
-            ui.add_space(8.0);
+            ui.add_space(spaced(8.0));
             ui.horizontal(|ui| {
                 if ui.button("Whole Playlist").clicked() {
                     choice = Some(url.just_list());
@@ -814,7 +1088,7 @@ impl PlunderedApp {
         egui::Modal::new(Id::unique("add_music")).show(context, |ui| {
             ui.set_width(440.0);
             ui.label(RichText::new("Add Music").size(18.0).strong());
-            ui.add_space(6.0);
+            ui.add_space(spaced(6.0));
             let edit = ui.add_enabled(
                 !busy,
                 egui::TextEdit::singleline(&mut prompt.url)
@@ -824,7 +1098,7 @@ impl PlunderedApp {
             if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 submit = true;
             }
-            ui.add_space(4.0);
+            ui.add_space(spaced(4.0));
             ui.add_enabled(
                 !busy,
                 egui::Checkbox::new(&mut prompt.crop, "Crop Album Art"),
@@ -832,7 +1106,7 @@ impl PlunderedApp {
             if let Some(error) = &prompt.error {
                 ui.colored_label(ERROR_RED, error);
             }
-            ui.add_space(8.0);
+            ui.add_space(spaced(8.0));
             ui.horizontal(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
                     cancel = true;
@@ -890,7 +1164,7 @@ impl PlunderedApp {
         egui::Modal::new(Id::unique("preferences")).show(context, |ui| {
             ui.set_width(460.0);
             ui.label(RichText::new("Preferences").size(18.0).strong());
-            ui.add_space(6.0);
+            ui.add_space(spaced(6.0));
             ui.label("Download folder");
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut preferences.folder).desired_width(340.0));
@@ -908,7 +1182,7 @@ impl PlunderedApp {
             if let Some(error) = &preferences.error {
                 ui.colored_label(ERROR_RED, error);
             }
-            ui.add_space(8.0);
+            ui.add_space(spaced(8.0));
             ui.horizontal(|ui| {
                 save = ui.button("Save").clicked();
                 cancel = ui.button("Cancel").clicked();
@@ -940,37 +1214,6 @@ fn to_groups(groups: Vec<(String, Vec<usize>)>) -> Vec<(Option<String>, Vec<usiz
         .collect()
 }
 
-fn console(ui: &mut egui::Ui, log: &[(LogKind, String)]) {
-    egui::Frame::new()
-        .fill(Color32::from_rgb(0x1e, 0x1f, 0x29))
-        .corner_radius(6.0)
-        .inner_margin(8.0)
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(200.0)
-                .auto_shrink([false, true])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if log.is_empty() {
-                        ui.label(
-                            RichText::new("$")
-                                .monospace()
-                                .color(Color32::from_rgb(0x9a, 0xa0, 0xb0)),
-                        );
-                    }
-                    for (kind, line) in log {
-                        let color = match kind {
-                            LogKind::Info => Color32::from_rgb(0xe6, 0xe6, 0xf0),
-                            LogKind::Ok => Color32::from_rgb(0x7e, 0xe7, 0x87),
-                            LogKind::Dim => Color32::from_rgb(0x8b, 0xc8, 0xf5),
-                            LogKind::Error => Color32::from_rgb(0xff, 0x7a, 0x7a),
-                        };
-                        ui.label(RichText::new(line).monospace().color(color));
-                    }
-                });
-        });
-}
-
 fn open_file(path: &Path) {
     #[cfg(windows)]
     let spawned = std::process::Command::new("explorer").arg(path).spawn();
@@ -994,10 +1237,6 @@ fn remove_directory_retrying(directory: &Path) {
 
 impl eframe::App for PlunderedApp {
     fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.restore_minimized {
-            self.restore_minimized = false;
-            context.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        }
         if let Some(minimized) = context.input(|input| input.viewport().minimized) {
             self.minimized = minimized;
         }
@@ -1014,26 +1253,66 @@ impl eframe::App for PlunderedApp {
         self.poll_background(context);
     }
 
+    fn raw_input_hook(&mut self, _context: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(receiver) = &self.system_theme_receiver {
+            while let Ok(theme) = receiver.try_recv() {
+                self.system_theme = Some(theme);
+            }
+        }
+        if let Some(theme) = self.system_theme {
+            raw_input.system_theme = Some(theme);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
+        let style = context.global_style();
+        let edge_frame =
+            egui::Frame::side_top_panel(&style).inner_margin(spaced_symmetric_margin(8, 2));
+        let central_frame = egui::Frame::central_panel(&style).inner_margin(spaced_margin(8));
 
-        egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
-        egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.top_bar(ui);
-            ui.add_space(4.0);
-        });
-        egui::Panel::bottom("progress").show(ui, |ui| self.progress_bar(ui));
-        egui::CentralPanel::default().show(ui, |ui| match self.page {
-            Page::Home => self.home_page(ui),
-            Page::Queue => self.queue_page(ui),
-        });
+        egui::Panel::top("menu_bar")
+            .frame(edge_frame)
+            .show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::top("top_bar")
+            .frame(edge_frame)
+            .show(ui, |ui| {
+                ui.add_space(spaced(4.0));
+                self.top_bar(ui);
+                ui.add_space(spaced(4.0));
+            });
+        let content_bottom = if self.library.queue_active() {
+            egui::Panel::bottom("download_status")
+                .frame(edge_frame)
+                .show(ui, |ui| self.download_status(ui))
+                .response
+                .rect
+                .top()
+        } else {
+            context.content_rect().bottom()
+        };
+        let central = egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| match self.page {
+                Page::Home => self.home_page(ui),
+                Page::Queue => self.queue_page(ui),
+            });
+        if self.bulk_actions_visible() {
+            self.bulk_actions(&context, central.response.rect.center().x, content_bottom);
+        }
+        self.thumbnail_viewer(&context);
 
         self.modals(&context);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string("minimized", self.minimized.to_string());
+        if self.minimized {
+            if let Some(settings) = &self.unminimized_window_settings {
+                storage.set_string(WINDOW_STORAGE_KEY, settings.clone());
+            }
+        } else {
+            self.unminimized_window_settings = storage.get_string(WINDOW_STORAGE_KEY);
+        }
     }
 
     fn on_exit(&mut self) {
