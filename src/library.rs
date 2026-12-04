@@ -110,6 +110,7 @@ pub struct Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
     All,
+    Fetched,
     Downloaded,
     Failed,
 }
@@ -238,6 +239,7 @@ impl Library {
         for (index, song) in self.songs.iter().enumerate() {
             let keep = match filter {
                 Filter::All => true,
+                Filter::Fetched => song.state == SongState::Idle,
                 Filter::Downloaded => matches!(song.state, SongState::Downloaded(_)),
                 Filter::Failed => song.state == SongState::Failed,
             };

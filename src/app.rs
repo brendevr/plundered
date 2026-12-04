@@ -50,6 +50,8 @@ const CONTENT_WIDTH_FRACTION: f32 = 0.865;
 const MODAL_SCALE: f32 = 1.0625;
 const FETCH_PROGRESS_HEIGHT: f32 = 6.0;
 const UNKNOWN_ARTIST: &str = "Unknown Artist";
+const DOWNLOADED_ART_NOTICE: &str =
+    "Album art for this song is no longer editable because the song has been downloaded.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -59,10 +61,17 @@ enum Page {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    All,
     Fetched,
     Queued,
     Downloaded,
     Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BulkAction {
+    RetryFailed,
+    DownloadFetched,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -333,7 +342,7 @@ impl PlunderedApp {
             tools: tools::tool_paths(),
             tools_ready: false,
             page: Page::Home,
-            tab: Tab::Fetched,
+            tab: Tab::All,
             library: Library::default(),
             thumbnails: Thumbnails::new(&creation_context.egui_ctx),
             icons: Icons::default(),
@@ -770,6 +779,7 @@ impl PlunderedApp {
     fn queue_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
+            ui.selectable_value(&mut self.tab, Tab::All, "All");
             ui.selectable_value(&mut self.tab, Tab::Fetched, "Fetched");
             ui.selectable_value(&mut self.tab, Tab::Queued, "Queued");
             ui.selectable_value(&mut self.tab, Tab::Downloaded, "Downloaded");
@@ -778,7 +788,8 @@ impl PlunderedApp {
         ui.separator();
 
         let groups: Vec<(Option<String>, Vec<usize>)> = match self.tab {
-            Tab::Fetched => to_groups(self.library.grouped(Filter::All)),
+            Tab::All => to_groups(self.library.grouped(Filter::All)),
+            Tab::Fetched => to_groups(self.library.grouped(Filter::Fetched)),
             Tab::Downloaded => to_groups(self.library.grouped(Filter::Downloaded)),
             Tab::Failed => to_groups(self.library.grouped(Filter::Failed)),
             Tab::Queued => {
@@ -1109,6 +1120,7 @@ impl PlunderedApp {
                 .map(|texture| (texture.id(), full_uv, texture.aspect_ratio()))
         });
 
+        let downloaded = matches!(song.state, SongState::Downloaded(_));
         let screen = context.content_rect();
         let mut close = context.input(|input| input.key_pressed(egui::Key::Escape));
         egui::Area::new(Id::unique("thumbnail_viewer"))
@@ -1130,6 +1142,18 @@ impl PlunderedApp {
                         .paint_at(ui, image_rect);
                         if full.is_none() {
                             paint_spinner(ui, image_rect.center());
+                        }
+                        if downloaded {
+                            ui.painter().text(
+                                egui::pos2(
+                                    image_rect.center().x,
+                                    image_rect.bottom() + spaced(16.0),
+                                ),
+                                Align2::CENTER_TOP,
+                                DOWNLOADED_ART_NOTICE,
+                                egui::TextStyle::Body.resolve(ui.style()),
+                                Color32::from_white_alpha(170),
+                            );
                         }
                     }
                     None => paint_spinner(ui, rect.center()),
@@ -1324,7 +1348,19 @@ impl PlunderedApp {
     }
 
     fn bulk_actions_visible(&self) -> bool {
-        self.page == Page::Queue && self.tab == Tab::Fetched
+        self.page == Page::Queue && !self.bulk_action_labels().is_empty()
+    }
+
+    fn bulk_action_labels(&self) -> Vec<(BulkAction, &'static str)> {
+        match self.tab {
+            Tab::All => vec![
+                (BulkAction::RetryFailed, "Retry Failed"),
+                (BulkAction::DownloadFetched, "Download Fetched"),
+            ],
+            Tab::Fetched => vec![(BulkAction::DownloadFetched, "Download All")],
+            Tab::Failed => vec![(BulkAction::RetryFailed, "Retry All")],
+            Tab::Queued | Tab::Downloaded => vec![],
+        }
     }
 
     fn bulk_actions(&mut self, context: &egui::Context, center_x: f32, bottom: f32) {
@@ -1348,19 +1384,17 @@ impl PlunderedApp {
                     .show(ui, |ui| {
                         enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
                         ui.horizontal(|ui| {
-                            let retry_all = egui::Button::new("Retry Failed");
-                            if ui
-                                .add_enabled(self.library.can_retry_all(), retry_all)
-                                .clicked()
-                            {
-                                self.library.retry_all();
-                            }
-                            let download_all = egui::Button::new("Download All");
-                            if ui
-                                .add_enabled(self.library.can_download_all(), download_all)
-                                .clicked()
-                            {
-                                self.library.download_all();
+                            for (action, label) in self.bulk_action_labels() {
+                                let enabled = match action {
+                                    BulkAction::RetryFailed => self.library.can_retry_all(),
+                                    BulkAction::DownloadFetched => self.library.can_download_all(),
+                                };
+                                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                    match action {
+                                        BulkAction::RetryFailed => self.library.retry_all(),
+                                        BulkAction::DownloadFetched => self.library.download_all(),
+                                    }
+                                }
                             }
                         });
                     });
