@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod icons;
 mod library;
 mod net;
 mod sanitize;
@@ -13,12 +14,16 @@ mod ytdlp;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Plundered")
+        .with_app_id("plundered")
+        .with_inner_size([1000.0, 700.0])
+        .with_min_inner_size([720.0, 480.0]);
+    if let Some(icon) = icons::window_icon(256) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Plundered")
-            .with_app_id("plundered")
-            .with_inner_size([1000.0, 700.0])
-            .with_min_inner_size([720.0, 480.0]),
+        viewport,
         persist_window: true,
         ..Default::default()
     };

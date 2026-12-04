@@ -13,6 +13,7 @@ flate2 = "1.1.11"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 rfd = "0.18.0"
 dirs = "7.0.0"
+resvg = { version = "0.50.0", default-features = false, features = ["raster-images"] }
 
 [profile.release]
 strip = true

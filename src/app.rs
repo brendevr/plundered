@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Align, Color32, Id, Layout, RichText};
 
+use crate::icons::{Icon, Icons};
 use crate::library::{Filter, Library, SongState, progress_text};
 use crate::sanitize::{sanitize_name, song_stem, unique_path};
 use crate::settings::Settings;
@@ -13,6 +14,9 @@ use crate::thumbnails::Thumbnails;
 use crate::tools::{self, DependencyMessage, LogKind, ToolPaths};
 use crate::urlclean::{CleanUrl, clean_url};
 use crate::ytdlp::{self, Downloaded, Fetched};
+
+const SUCCESS_GREEN: Color32 = Color32::from_rgb(0x2e, 0xb8, 0x4b);
+const ERROR_RED: Color32 = Color32::from_rgb(0xe0, 0x40, 0x40);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -108,6 +112,7 @@ pub struct PlunderedApp {
     tab: Tab,
     library: Library,
     thumbnails: Thumbnails,
+    icons: Icons,
 
     startup_check: Option<Receiver<bool>>,
     no_internet: Option<NoInternet>,
@@ -147,6 +152,7 @@ impl PlunderedApp {
             tab: Tab::Fetched,
             library: Library::default(),
             thumbnails: Thumbnails::new(&creation_context.egui_ctx),
+            icons: Icons::default(),
             startup_check: Some(spawn_online_check()),
             no_internet: None,
             dependency_job: None,
@@ -469,19 +475,11 @@ impl PlunderedApp {
     }
 
     fn home_page(&mut self, ui: &mut egui::Ui) {
-        let content_height = 240.0;
+        let content_height = 272.0;
         ui.add_space(((ui.available_height() - content_height) / 2.0).max(0.0));
         ui.vertical_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 96.0), egui::Sense::hover());
-            let accent = ui.visuals().selection.bg_fill;
-            ui.painter().rect_filled(rect, 20.0, accent);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "♫",
-                egui::FontId::proportional(56.0),
-                Color32::WHITE,
-            );
+            let logo = self.icons.logo(ui.ctx(), 128.0);
+            ui.add(logo);
             ui.add_space(16.0);
             ui.label(RichText::new("Download Music").size(28.0).strong());
             ui.add_space(4.0);
@@ -571,11 +569,14 @@ impl PlunderedApp {
     fn song_row(&mut self, ui: &mut egui::Ui, index: usize) -> bool {
         let song = &self.library.songs[index];
         let (icon, color) = match song.state {
-            SongState::Idle | SongState::Queued => ("⏳", ui.visuals().weak_text_color()),
-            SongState::Downloading => ("⬇", Color32::from_rgb(0x2e, 0xb8, 0x4b)),
-            SongState::Downloaded(_) => ("✔", ui.visuals().text_color()),
-            SongState::Failed => ("❌", Color32::from_rgb(0xe0, 0x40, 0x40)),
+            SongState::Idle | SongState::Queued => {
+                (Icon::Hourglass, ui.visuals().weak_text_color())
+            }
+            SongState::Downloading => (Icon::Downloading, SUCCESS_GREEN),
+            SongState::Downloaded(_) => (Icon::Check, ui.visuals().text_color()),
+            SongState::Failed => (Icon::Failed, ERROR_RED),
         };
+        let context = ui.ctx().clone();
         let title = song.title.clone();
         let artist = song.artist.clone();
         let state = song.state.clone();
@@ -585,10 +586,8 @@ impl PlunderedApp {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [24.0, 45.0],
-                    egui::Label::new(RichText::new(icon).size(18.0).color(color)),
-                );
+                let status_icon = self.icons.tinted(&context, icon, 22.0, color);
+                ui.add_sized([24.0, 45.0], status_icon);
 
                 let size = if crop {
                     egui::vec2(45.0, 45.0)
@@ -612,19 +611,23 @@ impl PlunderedApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     match &state {
                         SongState::Downloaded(path) => {
-                            if ui
-                                .button(RichText::new("▶").size(16.0))
-                                .on_hover_text("Play")
-                                .clicked()
-                            {
+                            let play_icon = self.icons.image(&context, Icon::Play, 20.0);
+                            let play_button =
+                                egui::Button::image(play_icon).image_tint_follows_text_color(true);
+                            if ui.add(play_button).on_hover_text("Play").clicked() {
                                 open_file(path);
                             }
                         }
                         SongState::Failed => {
                             let text =
                                 RichText::new("Error: Failed to download song. Click to retry.")
-                                    .color(Color32::from_rgb(0xe0, 0x40, 0x40));
-                            if ui.button(text).clicked() {
+                                    .color(ERROR_RED);
+                            let retry_icon =
+                                self.icons.tinted(&context, Icon::Retry, 16.0, ERROR_RED);
+                            if ui
+                                .add(egui::Button::image_and_text(retry_icon, text))
+                                .clicked()
+                            {
                                 retry = true;
                             }
                         }
@@ -715,10 +718,7 @@ impl PlunderedApp {
                 .show(ui, |ui| console(ui, &job.log));
             if let Some(error) = &job.failed {
                 ui.add_space(6.0);
-                ui.colored_label(
-                    Color32::from_rgb(0xe0, 0x40, 0x40),
-                    format!("Error: {error}"),
-                );
+                ui.colored_label(ERROR_RED, format!("Error: {error}"));
                 if job.failure_check.is_none() {
                     ui.horizontal(|ui| {
                         if ui.button("Retry").clicked() {
@@ -830,7 +830,7 @@ impl PlunderedApp {
                 egui::Checkbox::new(&mut prompt.crop, "Crop Album Art"),
             );
             if let Some(error) = &prompt.error {
-                ui.colored_label(Color32::from_rgb(0xe0, 0x40, 0x40), error);
+                ui.colored_label(ERROR_RED, error);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -906,7 +906,7 @@ impl PlunderedApp {
                 }
             });
             if let Some(error) = &preferences.error {
-                ui.colored_label(Color32::from_rgb(0xe0, 0x40, 0x40), error);
+                ui.colored_label(ERROR_RED, error);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
