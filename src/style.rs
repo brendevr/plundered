@@ -36,10 +36,26 @@ pub fn apply_spacing_scale(style: &mut egui::Style) {
     scale_margin(&mut spacing.menu_margin);
 }
 
+const MENU_BUTTON_PADDING: egui::Vec2 = egui::vec2(6.0, 4.0);
+const MENU_CORNER_RADIUS: u8 = 4;
+
 pub fn menu_bar_style(style: &mut egui::Style) {
     egui::containers::menu::menu_style(style);
-    style.spacing.button_padding *= SPACING_SCALE;
-    style.spacing.button_padding.x *= 3.0;
+    menu_item_style(style);
+}
+
+pub fn menu_item_style(style: &mut egui::Style) {
+    style.spacing.button_padding = MENU_BUTTON_PADDING * SPACING_SCALE;
+    let radius = egui::CornerRadius::same(MENU_CORNER_RADIUS);
+    let widgets = &mut style.visuals.widgets;
+    for visuals in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        visuals.corner_radius = radius;
+    }
 }
 
 pub fn enlarge_widgets(style: &mut egui::Style, factor: f32) {

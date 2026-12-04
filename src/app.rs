@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Align, Align2, Color32, Id, Layout, RichText};
 
+use crate::checkbox;
 use crate::console::{self, ConsoleHeight, ConsoleLog};
 use crate::crop::{self, AspectRatio, CropHandle};
 use crate::files;
@@ -15,9 +16,9 @@ use crate::normalized::{self, NormalizedImage};
 use crate::opener;
 use crate::process::ProcessSlot;
 use crate::sanitize::{sanitize_name, unique_path};
-use crate::settings::Settings;
+use crate::settings::{ColorScheme, Settings};
 use crate::style::{
-    apply_spacing_scale, enlarge_everything, enlarge_widgets, menu_bar_style,
+    apply_spacing_scale, enlarge_everything, enlarge_widgets, menu_bar_style, menu_item_style,
     scale_corner_radius_by, scale_margin_by, spaced, spaced_margin, spaced_symmetric_margin,
 };
 use crate::thumbnails::Thumbnails;
@@ -38,11 +39,11 @@ const ROW_THUMBNAIL_ASPECT_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 const PLACEHOLDER_ASPECT: f32 = 16.0 / 9.0;
 const CROP_GRAB_DISTANCE: f32 = 10.0;
 const CROP_HANDLE_SIZE: f32 = 9.0;
-const CHANGE_IMAGE_BUTTON_WIDTH: f32 = 170.0;
-const EDITOR_BUTTON_WIDTH: f32 = 110.0;
+const CHANGE_IMAGE_BUTTON_WIDTH: f32 = 170.0 * MODAL_WIDGET_SCALE;
+const EDITOR_BUTTON_WIDTH: f32 = 110.0 * MODAL_WIDGET_SCALE;
 const EDITOR_ROW_GAP: f32 = 16.0;
 const EDITOR_ASPECT_EXTRA_GAP: f32 = 8.0;
-const ASPECT_COMBO_WIDTH: f32 = 90.0;
+const ASPECT_COMBO_WIDTH: f32 = 90.0 * MODAL_WIDGET_SCALE;
 const PICKABLE_IMAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 const VIEWER_HEIGHT_FRACTION: f32 = 0.6;
 const HOME_LOGO_SIZE: f32 = 256.0;
@@ -51,6 +52,9 @@ const MODAL_SCALE: f32 = 1.0625;
 const FETCH_PROGRESS_HEIGHT: f32 = 6.0;
 const UNKNOWN_ARTIST: &str = "Unknown Artist";
 const DOWNLOADED_ART_NOTICE: &str =
+const MODAL_WIDGET_SCALE: f32 = 1.15;
+const EDITOR_CONTROL_SCALE: f32 = LARGE_CONTROL_SCALE * MODAL_WIDGET_SCALE;
+const HOME_ADD_MUSIC_SCALE: f32 = 1.2;
     "Album art for this song is no longer editable because the song has been downloaded.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,6 +234,7 @@ enum EditorOutcome {
 }
 
 struct PreferencesForm {
+    color_scheme: ColorScheme,
     folder: String,
     error: Option<String>,
 }
@@ -303,6 +308,33 @@ fn modal_points(points: f32) -> f32 {
     points * MODAL_SCALE
 }
 
+fn centered_row<R>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let width_id = Id::unique(id_salt);
+    let remembered_width = ui
+        .data(|data| data.get_temp::<f32>(width_id))
+        .unwrap_or(0.0);
+    let row_height = ui.spacing().interact_size.y;
+    let row = ui
+        .vertical_centered(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(remembered_width, row_height),
+                Layout::left_to_right(Align::Center),
+                add_contents,
+            )
+        })
+        .inner;
+    let measured_width = row.response.rect.width();
+    if (measured_width - remembered_width).abs() > 0.5 {
+        ui.data_mut(|data| data.insert_temp(width_id, measured_width));
+        ui.ctx().request_discard("centered row width changed");
+    }
+    row.inner
+}
+
 fn modal_frame(style: &egui::Style) -> egui::Frame {
     let mut frame = egui::Frame::popup(style);
     frame.inner_margin = scale_margin_by(frame.inner_margin, MODAL_SCALE);
@@ -327,18 +359,33 @@ fn spawn_online_check() -> Receiver<bool> {
     receiver
 }
 
+fn modal_widget_points(points: f32) -> f32 {
+    modal_points(points) * MODAL_WIDGET_SCALE
+}
+
+fn enlarge_modal_widgets(style: &mut egui::Style) {
+    enlarge_widgets(style, MODAL_WIDGET_SCALE);
+    let spacing = &mut style.spacing;
+    spacing.icon_width *= MODAL_WIDGET_SCALE;
+    spacing.icon_width_inner *= MODAL_WIDGET_SCALE;
+    spacing.icon_spacing *= MODAL_WIDGET_SCALE;
+    spacing.combo_width *= MODAL_WIDGET_SCALE;
+}
+
 impl PlunderedApp {
     pub fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&creation_context.egui_ctx);
+        let settings = Settings::load();
         creation_context
+            enlarge_modal_widgets(ui.style_mut());
             .egui_ctx
-            .set_theme(egui::ThemePreference::System);
+            .set_theme(settings.color_scheme.theme_preference());
         creation_context
             .egui_ctx
             .all_styles_mut(apply_spacing_scale);
         let (download_log_sender, download_log_receiver) = channel();
         Self {
-            settings: Settings::load(),
+            settings,
             tools: tools::tool_paths(),
             tools_ready: false,
             page: Page::Home,
@@ -697,6 +744,7 @@ impl PlunderedApp {
             ui.menu_button("File", |ui| {
                 if ui.button("Preferences").clicked() {
                     self.preferences = Some(PreferencesForm {
+                        color_scheme: self.settings.color_scheme,
                         folder: self.settings.download_folder.display().to_string(),
                         error: None,
                     });
@@ -746,6 +794,7 @@ impl PlunderedApp {
             let shadow = self.icons.logo_shadow(ui.ctx(), HOME_LOGO_SIZE);
             let shadow_alpha = if ui.visuals().dark_mode { 190 } else { 60 };
             let shadow_rect = egui::Rect::from_center_size(
+                menu_item_style(ui.style_mut());
                 logo_rect.center() + egui::vec2(0.0, HOME_LOGO_SIZE * 0.025),
                 shadow.size().unwrap_or(logo_rect.size()),
             );
@@ -766,7 +815,7 @@ impl PlunderedApp {
             ui.add_space(spaced(16.0));
             let clicked = ui
                 .scope(|ui| {
-                    enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
+                    enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE * HOME_ADD_MUSIC_SCALE);
                     ui.button("Add Music").clicked()
                 })
                 .inner;
@@ -1185,7 +1234,7 @@ impl PlunderedApp {
         let mut frame = modal_frame(&style);
         frame.inner_margin.top = EDITOR_ROW_GAP as i8;
         frame.inner_margin.bottom = EDITOR_ROW_GAP as i8;
-        let button_height = style.spacing.interact_size.y * LARGE_CONTROL_SCALE;
+        let button_height = style.spacing.interact_size.y * EDITOR_CONTROL_SCALE;
         let aspect = editor.image.as_ref().map_or(PLACEHOLDER_ASPECT, |image| {
             image.width as f32 / image.height as f32
         });
@@ -1202,7 +1251,7 @@ impl PlunderedApp {
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(200))
             .show(context, |ui| {
-                enlarge_widgets(ui.style_mut(), LARGE_CONTROL_SCALE);
+                enlarge_widgets(ui.style_mut(), EDITOR_CONTROL_SCALE);
                 let loading = editor.loading.is_some();
                 let bottom_toolbar_width =
                     3.0 * EDITOR_BUTTON_WIDTH + 2.0 * ui.spacing().item_spacing.x;
@@ -1493,12 +1542,12 @@ impl PlunderedApp {
             return;
         };
         show_modal(context, "no_internet", |ui| {
-            ui.set_width(modal_points(340.0));
+            ui.set_width(modal_widget_points(340.0));
             ui.vertical_centered(|ui| {
                 ui.add_space(modal_points(spaced(6.0)));
                 ui.label(
                     RichText::new("You'll need internet access to use this app.")
-                        .size(modal_points(15.0)),
+                        .size(modal_widget_points(15.0)),
                 );
                 ui.add_space(modal_points(spaced(10.0)));
                 if no_internet.checking.is_some() {
@@ -1519,10 +1568,10 @@ impl PlunderedApp {
         let mut retry = false;
         let mut close = false;
         show_modal(context, "deps", |ui| {
-            ui.set_width(modal_points(520.0));
+            ui.set_width(modal_widget_points(520.0));
             ui.label(
                 RichText::new("Downloading App Dependencies...")
-                    .size(modal_points(16.0))
+                    .size(modal_widget_points(16.0))
                     .strong(),
             );
             ui.add_space(modal_points(spaced(6.0)));
@@ -1537,7 +1586,7 @@ impl PlunderedApp {
                 ui.add_space(modal_points(spaced(6.0)));
                 ui.colored_label(ERROR_RED, format!("Error: {error}"));
                 if job.failure_check.is_none() {
-                    ui.horizontal(|ui| {
+                    centered_row(ui, "dependency_buttons", |ui| {
                         if ui.button("Retry").clicked() {
                             retry = true;
                         }
@@ -1564,10 +1613,10 @@ impl PlunderedApp {
         let mut quit = false;
         let mut cancel = false;
         show_modal(context, "quit", |ui| {
-            ui.set_width(modal_points(340.0));
+            ui.set_width(modal_widget_points(340.0));
             ui.label("Downloads are still in progress. Quit anyway?");
             ui.add_space(modal_points(spaced(8.0)));
-            ui.horizontal(|ui| {
+            centered_row(ui, "quit_buttons", |ui| {
                 quit = ui.button("Quit").clicked();
                 cancel = ui.button("Cancel").clicked();
             });
@@ -1589,10 +1638,10 @@ impl PlunderedApp {
         };
         let mut choice: Option<Option<CleanUrl>> = None;
         show_modal(context, "question", |ui| {
-            ui.set_width(modal_points(380.0));
+            ui.set_width(modal_widget_points(380.0));
             ui.label("This link is a song inside a playlist. What would you like to add?");
             ui.add_space(modal_points(spaced(8.0)));
-            ui.horizontal(|ui| {
+            centered_row(ui, "question_buttons", |ui| {
                 if ui.button("Whole Playlist").clicked() {
                     choice = Some(url.just_list());
                 }
@@ -1631,8 +1680,12 @@ impl PlunderedApp {
         let mut submit = false;
         let mut cancel = false;
         show_modal(context, "add_music", |ui| {
-            ui.set_width(modal_points(440.0));
-            ui.label(RichText::new("Add Music").size(modal_points(18.0)).strong());
+            ui.set_width(modal_widget_points(440.0));
+            ui.label(
+                RichText::new("Add Music")
+                    .size(modal_widget_points(18.0))
+                    .strong(),
+            );
             ui.add_space(modal_points(spaced(6.0)));
             let edit = ui.add_enabled(
                 !busy,
@@ -1644,10 +1697,9 @@ impl PlunderedApp {
                 submit = true;
             }
             ui.add_space(modal_points(spaced(4.0)));
-            ui.add_enabled(
-                !busy,
-                egui::Checkbox::new(&mut prompt.crop, "Crop Album Art"),
-            );
+            ui.add_enabled_ui(!busy, |ui| {
+                checkbox::checkbox(ui, &mut prompt.crop, "Crop Album Art")
+            });
             if let Some(error) = &prompt.error {
                 ui.colored_label(ERROR_RED, error);
             }
@@ -1659,7 +1711,7 @@ impl PlunderedApp {
                 );
                 ui.add_space(modal_points(spaced(6.0)));
             }
-            ui.horizontal(|ui| {
+            centered_row(ui, "add_music_buttons", |ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
                     cancel = true;
                 }
@@ -1671,7 +1723,7 @@ impl PlunderedApp {
                                 "Add",
                                 egui::Atom::custom(
                                     spinner_id,
-                                    egui::Vec2::splat(modal_points(14.0)),
+                                    egui::Vec2::splat(modal_widget_points(14.0)),
                                 ),
                             ))
                             .atom_ui(ui)
@@ -1682,7 +1734,7 @@ impl PlunderedApp {
                     .inner;
                 if let Some(rect) = response.rect(spinner_id) {
                     egui::Spinner::new()
-                        .size(modal_points(14.0))
+                        .size(modal_widget_points(14.0))
                         .paint_at(ui, rect);
                 }
                 if response.response.clicked() {
@@ -1719,18 +1771,27 @@ impl PlunderedApp {
         let mut save = false;
         let mut cancel = false;
         show_modal(context, "preferences", |ui| {
-            ui.set_width(modal_points(460.0));
+            ui.set_width(modal_widget_points(460.0));
             ui.label(
                 RichText::new("Preferences")
-                    .size(modal_points(18.0))
+                    .size(modal_widget_points(18.0))
                     .strong(),
             );
+            ui.add_space(modal_points(spaced(6.0)));
+            ui.label("Color Scheme");
+            egui::ComboBox::from_id_salt("color_scheme")
+                .selected_text(preferences.color_scheme.label())
+                .show_ui(ui, |ui| {
+                    for scheme in ColorScheme::ALL {
+                        ui.selectable_value(&mut preferences.color_scheme, scheme, scheme.label());
+                    }
+                });
             ui.add_space(modal_points(spaced(6.0)));
             ui.label("Download folder");
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut preferences.folder)
-                        .desired_width(modal_points(340.0)),
+                        .desired_width(modal_widget_points(340.0)),
                 );
                 if ui.button("Browse...").clicked() {
                     let mut dialog = rfd::FileDialog::new();
@@ -1747,7 +1808,7 @@ impl PlunderedApp {
                 ui.colored_label(ERROR_RED, error);
             }
             ui.add_space(modal_points(spaced(8.0)));
-            ui.horizontal(|ui| {
+            centered_row(ui, "preferences_buttons", |ui| {
                 save = ui.button("Save").clicked();
                 cancel = ui.button("Cancel").clicked();
             });
@@ -1761,6 +1822,8 @@ impl PlunderedApp {
                 return;
             }
             self.settings.download_folder = PathBuf::from(folder);
+            self.settings.color_scheme = preferences.color_scheme;
+            context.set_theme(self.settings.color_scheme.theme_preference());
             match self.settings.save() {
                 Ok(()) => self.preferences = None,
                 Err(error) => {
@@ -1983,9 +2046,11 @@ impl eframe::App for PlunderedApp {
         egui::Panel::top("top_bar")
             .frame(edge_frame)
             .show(ui, |ui| {
-                ui.add_space(spaced(4.0));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let gap = spaced(4.0).round();
+                ui.add_space(gap);
                 self.top_bar(ui);
-                ui.add_space(spaced(4.0));
+                ui.add_space(gap);
             });
         let content_bottom = if self.library.queue_active() {
             egui::Panel::bottom("download_status")

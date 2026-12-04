@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod checkbox;
 #[cfg(target_os = "linux")]
 mod color_scheme;
 mod console;
