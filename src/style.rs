@@ -49,3 +49,36 @@ pub fn enlarge_widgets(style: &mut egui::Style, factor: f32) {
         font.size *= factor;
     }
 }
+
+pub fn enlarge_everything(style: &mut egui::Style, factor: f32) {
+    enlarge_widgets(style, factor);
+    let spacing = &mut style.spacing;
+    spacing.item_spacing *= factor;
+    spacing.indent *= factor;
+    spacing.icon_width *= factor;
+    spacing.icon_width_inner *= factor;
+    spacing.icon_spacing *= factor;
+    spacing.text_edit_width *= factor;
+    spacing.combo_width *= factor;
+    spacing.slider_width *= factor;
+}
+
+pub fn scale_margin_by(margin: Margin, factor: f32) -> Margin {
+    let scale = |points: i8| (f32::from(points) * factor).round().min(f32::from(i8::MAX)) as i8;
+    Margin {
+        left: scale(margin.left),
+        right: scale(margin.right),
+        top: scale(margin.top),
+        bottom: scale(margin.bottom),
+    }
+}
+
+pub fn scale_corner_radius_by(radius: egui::CornerRadius, factor: f32) -> egui::CornerRadius {
+    let scale = |points: u8| (f32::from(points) * factor).round().min(f32::from(u8::MAX)) as u8;
+    egui::CornerRadius {
+        nw: scale(radius.nw),
+        ne: scale(radius.ne),
+        sw: scale(radius.sw),
+        se: scale(radius.se),
+    }
+}

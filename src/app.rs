@@ -14,8 +14,8 @@ use crate::process::ProcessSlot;
 use crate::sanitize::{sanitize_name, song_stem, unique_path};
 use crate::settings::Settings;
 use crate::style::{
-    apply_spacing_scale, enlarge_widgets, menu_bar_style, spaced, spaced_margin,
-    spaced_symmetric_margin,
+    apply_spacing_scale, enlarge_everything, enlarge_widgets, menu_bar_style,
+    scale_corner_radius_by, scale_margin_by, spaced, spaced_margin, spaced_symmetric_margin,
 };
 use crate::thumbnails::{Thumbnails, center_square_uv};
 use crate::tools::{self, DependencyMessage, LogKind, ToolPaths};
@@ -30,6 +30,8 @@ const THUMBNAIL_HOVER_GROWTH: f32 = 0.1;
 const VIEWER_HEIGHT_FRACTION: f32 = 0.6;
 const HOME_LOGO_SIZE: f32 = 256.0;
 const CONTENT_WIDTH_FRACTION: f32 = 0.865;
+const MODAL_SCALE: f32 = 1.0625;
+const FETCH_PROGRESS_HEIGHT: f32 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -88,6 +90,7 @@ struct AddPrompt {
     error: Option<String>,
     pending: Option<String>,
     fetching: Option<Receiver<Result<Fetched, String>>>,
+    awaiting_thumbnails: Option<Fetched>,
 }
 
 impl AddPrompt {
@@ -98,10 +101,11 @@ impl AddPrompt {
             error: None,
             pending: None,
             fetching: None,
+            awaiting_thumbnails: None,
         }
     }
     fn busy(&self) -> bool {
-        self.pending.is_some() || self.fetching.is_some()
+        self.pending.is_some() || self.fetching.is_some() || self.awaiting_thumbnails.is_some()
     }
 }
 
@@ -174,6 +178,23 @@ fn inset_content(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), add_contents);
 }
 
+fn modal_points(points: f32) -> f32 {
+    points * MODAL_SCALE
+}
+
+fn show_modal(context: &egui::Context, name: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let style = context.global_style();
+    let mut frame = egui::Frame::popup(&style);
+    frame.inner_margin = scale_margin_by(frame.inner_margin, MODAL_SCALE);
+    frame.corner_radius = scale_corner_radius_by(frame.corner_radius, MODAL_SCALE);
+    egui::Modal::new(Id::unique(name))
+        .frame(frame)
+        .show(context, |ui| {
+            enlarge_everything(ui.style_mut(), MODAL_SCALE);
+            add_contents(ui);
+        });
+}
+
 fn spawn_online_check() -> Receiver<bool> {
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
@@ -234,10 +255,29 @@ impl PlunderedApp {
         });
     }
 
+    fn fetch_progress(&self) -> f32 {
+        let Some(fetched) = self
+            .add_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.awaiting_thumbnails.as_ref())
+        else {
+            return 0.0;
+        };
+        if fetched.entries.is_empty() {
+            return 1.0;
+        }
+        let finished = fetched
+            .entries
+            .iter()
+            .filter(|entry| self.thumbnails.is_finished(&entry.video_id))
+            .count();
+        finished as f32 / fetched.entries.len() as f32
+    }
+
     fn fetch_running(&self) -> bool {
         self.add_prompt
             .as_ref()
-            .is_some_and(|prompt| prompt.fetching.is_some())
+            .is_some_and(|prompt| prompt.fetching.is_some() || prompt.awaiting_thumbnails.is_some())
     }
 
     fn stop_download(&mut self) {
@@ -386,6 +426,23 @@ impl PlunderedApp {
             return;
         };
 
+        if let Some(fetched) = &prompt.awaiting_thumbnails {
+            let thumbnails = &self.thumbnails;
+            let all_finished = fetched
+                .entries
+                .iter()
+                .all(|entry| thumbnails.is_finished(&entry.video_id));
+            if all_finished {
+                let crop = prompt.crop;
+                if let Some(fetched) = prompt.awaiting_thumbnails.take() {
+                    self.library.add(&fetched.playlist, fetched.entries, crop);
+                }
+                self.add_prompt = None;
+                self.page = Page::Queue;
+            }
+            return;
+        }
+
         if can_start && prompt.fetching.is_none() {
             if let Some(url) = prompt.pending.take() {
                 let (sender, receiver) = channel();
@@ -402,14 +459,11 @@ impl PlunderedApp {
         prompt.fetching = None;
         match result {
             Ok(fetched) => {
-                let crop = prompt.crop;
                 for entry in &fetched.entries {
                     self.thumbnails
-                        .prefetch(&entry.video_id, &entry.thumbnail_urls);
+                        .prefetch(&entry.video_id, &entry.thumbnail_urls, &self.tools);
                 }
-                self.library.add(&fetched.playlist, fetched.entries, crop);
-                self.add_prompt = None;
-                self.page = Page::Queue;
+                prompt.awaiting_thumbnails = Some(fetched);
             }
             Err(error) => prompt.error = Some(format!("Couldn't fetch this URL. {error}")),
         }
@@ -964,12 +1018,15 @@ impl PlunderedApp {
         let Some(no_internet) = &mut self.no_internet else {
             return;
         };
-        egui::Modal::new(Id::unique("no_internet")).show(context, |ui| {
-            ui.set_width(340.0);
+        show_modal(context, "no_internet", |ui| {
+            ui.set_width(modal_points(340.0));
             ui.vertical_centered(|ui| {
-                ui.add_space(spaced(6.0));
-                ui.label(RichText::new("You'll need internet access to use this app.").size(15.0));
-                ui.add_space(spaced(10.0));
+                ui.add_space(modal_points(spaced(6.0)));
+                ui.label(
+                    RichText::new("You'll need internet access to use this app.")
+                        .size(modal_points(15.0)),
+                );
+                ui.add_space(modal_points(spaced(10.0)));
                 if no_internet.checking.is_some() {
                     ui.add_enabled(false, egui::Button::new("Retry"));
                     ui.spinner();
@@ -987,23 +1044,23 @@ impl PlunderedApp {
         };
         let mut retry = false;
         let mut close = false;
-        egui::Modal::new(Id::unique("deps")).show(context, |ui| {
-            ui.set_width(520.0);
+        show_modal(context, "deps", |ui| {
+            ui.set_width(modal_points(520.0));
             ui.label(
                 RichText::new("Downloading App Dependencies...")
-                    .size(16.0)
+                    .size(modal_points(16.0))
                     .strong(),
             );
-            ui.add_space(spaced(6.0));
+            ui.add_space(modal_points(spaced(6.0)));
             ui.add(egui::ProgressBar::new(job.progress).show_percentage());
-            ui.add_space(spaced(6.0));
+            ui.add_space(modal_points(spaced(6.0)));
             egui::CollapsingHeader::new("Console output")
                 .default_open(false)
                 .show(ui, |ui| {
-                    console::show(ui, &job.log, ConsoleHeight::UpTo(200.0))
+                    console::show(ui, &job.log, ConsoleHeight::UpTo(modal_points(200.0)))
                 });
             if let Some(error) = &job.failed {
-                ui.add_space(spaced(6.0));
+                ui.add_space(modal_points(spaced(6.0)));
                 ui.colored_label(ERROR_RED, format!("Error: {error}"));
                 if job.failure_check.is_none() {
                     ui.horizontal(|ui| {
@@ -1032,10 +1089,10 @@ impl PlunderedApp {
     fn quit_modal(&mut self, context: &egui::Context) {
         let mut quit = false;
         let mut cancel = false;
-        egui::Modal::new(Id::unique("quit")).show(context, |ui| {
-            ui.set_width(340.0);
+        show_modal(context, "quit", |ui| {
+            ui.set_width(modal_points(340.0));
             ui.label("Downloads are still in progress. Quit anyway?");
-            ui.add_space(spaced(8.0));
+            ui.add_space(modal_points(spaced(8.0)));
             ui.horizontal(|ui| {
                 quit = ui.button("Quit").clicked();
                 cancel = ui.button("Cancel").clicked();
@@ -1057,10 +1114,10 @@ impl PlunderedApp {
             return;
         };
         let mut choice: Option<Option<CleanUrl>> = None;
-        egui::Modal::new(Id::unique("question")).show(context, |ui| {
-            ui.set_width(380.0);
+        show_modal(context, "question", |ui| {
+            ui.set_width(modal_points(380.0));
             ui.label("This link is a song inside a playlist. What would you like to add?");
-            ui.add_space(spaced(8.0));
+            ui.add_space(modal_points(spaced(8.0)));
             ui.horizontal(|ui| {
                 if ui.button("Whole Playlist").clicked() {
                     choice = Some(url.just_list());
@@ -1083,6 +1140,7 @@ impl PlunderedApp {
                     error: None,
                     pending: Some(url),
                     fetching: None,
+                    awaiting_thumbnails: None,
                 });
             }
             Some(None) => self.question = None,
@@ -1091,16 +1149,17 @@ impl PlunderedApp {
     }
 
     fn add_modal(&mut self, context: &egui::Context) {
+        let fetch_progress = self.fetch_progress();
         let Some(prompt) = &mut self.add_prompt else {
             return;
         };
         let busy = prompt.busy();
         let mut submit = false;
         let mut cancel = false;
-        egui::Modal::new(Id::unique("add_music")).show(context, |ui| {
-            ui.set_width(440.0);
-            ui.label(RichText::new("Add Music").size(18.0).strong());
-            ui.add_space(spaced(6.0));
+        show_modal(context, "add_music", |ui| {
+            ui.set_width(modal_points(440.0));
+            ui.label(RichText::new("Add Music").size(modal_points(18.0)).strong());
+            ui.add_space(modal_points(spaced(6.0)));
             let edit = ui.add_enabled(
                 !busy,
                 egui::TextEdit::singleline(&mut prompt.url)
@@ -1110,7 +1169,7 @@ impl PlunderedApp {
             if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 submit = true;
             }
-            ui.add_space(spaced(4.0));
+            ui.add_space(modal_points(spaced(4.0)));
             ui.add_enabled(
                 !busy,
                 egui::Checkbox::new(&mut prompt.crop, "Crop Album Art"),
@@ -1118,7 +1177,14 @@ impl PlunderedApp {
             if let Some(error) = &prompt.error {
                 ui.colored_label(ERROR_RED, error);
             }
-            ui.add_space(spaced(8.0));
+            ui.add_space(modal_points(spaced(8.0)));
+            if busy {
+                ui.add(
+                    egui::ProgressBar::new(fetch_progress)
+                        .desired_height(modal_points(FETCH_PROGRESS_HEIGHT)),
+                );
+                ui.add_space(modal_points(spaced(6.0)));
+            }
             ui.horizontal(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
                     cancel = true;
@@ -1129,7 +1195,10 @@ impl PlunderedApp {
                         if busy {
                             egui::Button::new((
                                 "Add",
-                                egui::Atom::custom(spinner_id, egui::Vec2::splat(14.0)),
+                                egui::Atom::custom(
+                                    spinner_id,
+                                    egui::Vec2::splat(modal_points(14.0)),
+                                ),
                             ))
                             .atom_ui(ui)
                         } else {
@@ -1138,7 +1207,9 @@ impl PlunderedApp {
                     })
                     .inner;
                 if let Some(rect) = response.rect(spinner_id) {
-                    egui::Spinner::new().size(14.0).paint_at(ui, rect);
+                    egui::Spinner::new()
+                        .size(modal_points(14.0))
+                        .paint_at(ui, rect);
                 }
                 if response.response.clicked() {
                     submit = true;
@@ -1173,13 +1244,20 @@ impl PlunderedApp {
         };
         let mut save = false;
         let mut cancel = false;
-        egui::Modal::new(Id::unique("preferences")).show(context, |ui| {
-            ui.set_width(460.0);
-            ui.label(RichText::new("Preferences").size(18.0).strong());
-            ui.add_space(spaced(6.0));
+        show_modal(context, "preferences", |ui| {
+            ui.set_width(modal_points(460.0));
+            ui.label(
+                RichText::new("Preferences")
+                    .size(modal_points(18.0))
+                    .strong(),
+            );
+            ui.add_space(modal_points(spaced(6.0)));
             ui.label("Download folder");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut preferences.folder).desired_width(340.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut preferences.folder)
+                        .desired_width(modal_points(340.0)),
+                );
                 if ui.button("Browse...").clicked() {
                     let mut dialog = rfd::FileDialog::new();
                     let current = PathBuf::from(&preferences.folder);
@@ -1194,7 +1272,7 @@ impl PlunderedApp {
             if let Some(error) = &preferences.error {
                 ui.colored_label(ERROR_RED, error);
             }
-            ui.add_space(spaced(8.0));
+            ui.add_space(modal_points(spaced(8.0)));
             ui.horizontal(|ui| {
                 save = ui.button("Save").clicked();
                 cancel = ui.button("Cancel").clicked();
@@ -1264,11 +1342,9 @@ impl eframe::App for PlunderedApp {
         egui::Panel::top("top_bar")
             .frame(edge_frame)
             .show(ui, |ui| {
-                inset_content(ui, |ui| {
-                    ui.add_space(spaced(4.0));
-                    self.top_bar(ui);
-                    ui.add_space(spaced(4.0));
-                });
+                ui.add_space(spaced(4.0));
+                self.top_bar(ui);
+                ui.add_space(spaced(4.0));
             });
         let content_bottom = if self.library.queue_active() {
             egui::Panel::bottom("download_status")

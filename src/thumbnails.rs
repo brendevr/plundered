@@ -5,11 +5,20 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::tools::ToolPaths;
+
 const DOWNLOAD_WORKER_COUNT: usize = 4;
 const DECODE_WORKER_COUNT: usize = 2;
 const ROW_THUMBNAIL_HEIGHT: u32 = 96;
 const MAX_DOWNLOAD_ATTEMPTS: usize = 4;
 const SOURCE_WAIT_LIMIT: Duration = Duration::from_secs(300);
+const MINIMUM_REASONABLE_WIDTH: u32 = 640;
+const KNOWN_THUMBNAIL_PATHS: [&str; 4] = [
+    "vi_webp/{id}/maxresdefault.webp",
+    "vi/{id}/maxresdefault.jpg",
+    "vi/{id}/hq720.jpg",
+    "vi/{id}/sddefault.jpg",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Variant {
@@ -71,7 +80,7 @@ enum WorkerResult {
     },
 }
 
-type DownloadJob = (String, Vec<String>, Arc<SharedSource>);
+type DownloadJob = (String, Vec<String>, ToolPaths, Arc<SharedSource>);
 type DecodeJob = (String, Variant, Arc<Vec<u8>>);
 
 pub struct Thumbnails {
@@ -91,8 +100,8 @@ impl Thumbnails {
             DOWNLOAD_WORKER_COUNT,
             context,
             &result_sender,
-            move |(video_id, urls, source): DownloadJob| {
-                source.finish(download_first_decodable(&agent, &urls).map(Arc::new));
+            move |(video_id, fetch_urls, tools, source): DownloadJob| {
+                source.finish(download_best(&agent, &tools, &video_id, &fetch_urls).map(Arc::new));
                 WorkerResult::Downloaded { video_id }
             },
         );
@@ -116,15 +125,24 @@ impl Thumbnails {
         }
     }
 
-    pub fn prefetch(&mut self, video_id: &str, urls: &[String]) {
+    pub fn prefetch(&mut self, video_id: &str, urls: &[String], tools: &ToolPaths) {
         if !self.sources.contains_key(video_id) {
             let source = Arc::new(SharedSource::default());
             self.sources
                 .insert(video_id.to_string(), Arc::clone(&source));
-            let _ = self
-                .download_sender
-                .send((video_id.to_string(), urls.to_vec(), source));
+            let _ = self.download_sender.send((
+                video_id.to_string(),
+                urls.to_vec(),
+                tools.clone(),
+                source,
+            ));
         }
+    }
+
+    pub fn is_finished(&self, video_id: &str) -> bool {
+        self.sources
+            .get(video_id)
+            .is_none_or(|source| !matches!(source.state(), Source::Downloading))
     }
 
     pub fn source(&mut self, video_id: &str) -> Arc<SharedSource> {
@@ -269,12 +287,51 @@ fn spawn_pool<Job: Send + 'static>(
     job_sender
 }
 
-fn download_first_decodable(agent: &ureq::Agent, urls: &[String]) -> Option<Vec<u8>> {
+pub fn known_thumbnail_urls(video_id: &str) -> Vec<String> {
+    KNOWN_THUMBNAIL_PATHS
+        .iter()
+        .map(|path| format!("https://i.ytimg.com/{}", path.replace("{id}", video_id)))
+        .collect()
+}
+
+fn download_best(
+    agent: &ureq::Agent,
+    tools: &ToolPaths,
+    video_id: &str,
+    fetch_urls: &[String],
+) -> Option<Vec<u8>> {
+    if let Some(bytes) = download_first(agent, &known_thumbnail_urls(video_id), true) {
+        return Some(bytes);
+    }
+    let video_url = format!("https://www.youtube.com/watch?v={video_id}");
+    if let Ok(fetched) = crate::ytdlp::fetch(tools, &video_url) {
+        let video_urls = fetched
+            .entries
+            .into_iter()
+            .next()
+            .map(|entry| entry.thumbnail_urls)
+            .unwrap_or_default();
+        if let Some(bytes) = download_first(agent, &video_urls, true) {
+            return Some(bytes);
+        }
+    }
+    download_first(agent, fetch_urls, false)
+}
+
+fn download_first(
+    agent: &ureq::Agent,
+    urls: &[String],
+    require_reasonable: bool,
+) -> Option<Vec<u8>> {
     urls.iter().take(MAX_DOWNLOAD_ATTEMPTS).find_map(|url| {
-        crate::net::get_bytes(agent, url, |_| {})
-            .ok()
-            .filter(|bytes| image::load_from_memory(bytes).is_ok())
+        let bytes = crate::net::get_bytes(agent, url, |_| {}).ok()?;
+        let image = image::load_from_memory(&bytes).ok()?;
+        (!require_reasonable || is_reasonable_resolution(image.width())).then_some(bytes)
     })
+}
+
+fn is_reasonable_resolution(width: u32) -> bool {
+    width >= MINIMUM_REASONABLE_WIDTH
 }
 
 pub fn decode_source(bytes: &[u8]) -> Option<image::DynamicImage> {
@@ -353,7 +410,7 @@ pub fn center_square_uv(width: f32, height: f32) -> egui::Rect {
 }
 
 pub fn ranked_thumbnail_urls(info: &serde_json::Value) -> Vec<String> {
-    let mut candidates: Vec<(u64, i64, usize, &str)> = info["thumbnails"]
+    let mut candidates: Vec<(i64, u64, usize, &str)> = info["thumbnails"]
         .as_array()
         .map(|thumbnails| {
             thumbnails
@@ -364,7 +421,7 @@ pub fn ranked_thumbnail_urls(info: &serde_json::Value) -> Vec<String> {
                     let area = thumbnail["width"].as_u64().unwrap_or(0)
                         * thumbnail["height"].as_u64().unwrap_or(0);
                     let preference = thumbnail["preference"].as_i64().unwrap_or(i64::MIN);
-                    Some((area, preference, index, url))
+                    Some((preference, area, index, url))
                 })
                 .collect()
         })
