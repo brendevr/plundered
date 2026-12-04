@@ -9,8 +9,6 @@ const SHADOW_PADDING_SIGMAS: f32 = 3.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
-    Hourglass,
-    Downloading,
     Check,
     Failed,
     Play,
@@ -20,8 +18,6 @@ pub enum Icon {
 impl Icon {
     fn svg(self) -> &'static [u8] {
         match self {
-            Icon::Hourglass => include_bytes!("../assets/icons/hourglass_empty.svg"),
-            Icon::Downloading => include_bytes!("../assets/icons/arrow_downward.svg"),
             Icon::Check => include_bytes!("../assets/icons/check.svg"),
             Icon::Failed => include_bytes!("../assets/icons/failed.svg"),
             Icon::Play => include_bytes!("../assets/icons/play_arrow.svg"),

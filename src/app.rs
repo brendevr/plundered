@@ -10,6 +10,7 @@ use crate::crop::{self, AspectRatio, CropHandle};
 use crate::files;
 use crate::icons::{Icon, Icons};
 use crate::library::{Filter, Library, SongState, progress_text};
+use crate::loading_dots;
 use crate::normalized::{self, NormalizedImage};
 use crate::opener;
 use crate::process::ProcessSlot;
@@ -30,6 +31,9 @@ const DOWNLOAD_CONSOLE_HEIGHT: f32 = 220.0;
 const LARGE_CONTROL_SCALE: f32 = 1.25;
 const THUMBNAIL_HOVER_GROWTH: f32 = 0.1;
 const ROW_THUMBNAIL_HEIGHT: f32 = 45.0;
+const ROW_ACTION_BUTTON_SIZE: f32 = 38.25;
+const ROW_PLAY_ICON_SIZE: f32 = 29.75;
+const ROW_ACTION_BUTTON_INSET: f32 = (ROW_THUMBNAIL_HEIGHT - ROW_ACTION_BUTTON_SIZE) / 2.0;
 const ROW_THUMBNAIL_ASPECT_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 const PLACEHOLDER_ASPECT: f32 = 16.0 / 9.0;
 const CROP_GRAB_DISTANCE: f32 = 10.0;
@@ -822,13 +826,13 @@ impl PlunderedApp {
 
     fn song_row(&mut self, ui: &mut egui::Ui, index: usize) -> bool {
         let song = &self.library.songs[index];
-        let (icon, color) = match song.state {
+        let status_icon = match song.state {
             SongState::Idle | SongState::Queued => {
-                (Icon::Hourglass, ui.visuals().weak_text_color())
+                Some((Icon::Check, ui.visuals().weak_text_color()))
             }
-            SongState::Downloading => (Icon::Downloading, SUCCESS_GREEN),
-            SongState::Downloaded(_) => (Icon::Check, ui.visuals().text_color()),
-            SongState::Failed => (Icon::Failed, ERROR_RED),
+            SongState::Downloading => None,
+            SongState::Downloaded(_) => Some((Icon::Check, SUCCESS_GREEN)),
+            SongState::Failed => Some((Icon::Failed, ERROR_RED)),
         };
         let context = ui.ctx().clone();
         let editable = song.is_editable();
@@ -844,18 +848,30 @@ impl PlunderedApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let status_icon = self.icons.tinted(&context, icon, 22.0, color);
-                    ui.add_sized([24.0, 45.0], status_icon);
+                    ui.add_space(ROW_ACTION_BUTTON_INSET);
+                    let status_size = egui::vec2(24.0, ROW_THUMBNAIL_HEIGHT);
+                    match status_icon {
+                        Some((icon, color)) => {
+                            let image = self.icons.tinted(&context, icon, 22.0, color);
+                            ui.add_sized(status_size, image);
+                        }
+                        None => {
+                            loading_dots::show(ui, status_size, 20.0, loading_dots::LOADING_BLUE);
+                        }
+                    }
 
                     self.row_thumbnail(ui, index, image.as_ref(), crop_rect);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(ROW_ACTION_BUTTON_INSET);
                         match &state {
                             SongState::Downloaded(path) => {
-                                let play_icon = self.icons.image(&context, Icon::Play, 20.0);
-                                let play_button = egui::Button::image(play_icon)
-                                    .image_tint_follows_text_color(true);
-                                if ui.add(play_button).on_hover_text("Play").clicked() {
+                                let play_icon =
+                                    self.icons.image(&context, Icon::Play, ROW_PLAY_ICON_SIZE);
+                                if square_icon_button(ui, play_icon, ROW_ACTION_BUTTON_SIZE)
+                                    .on_hover_text("Play")
+                                    .clicked()
+                                {
                                     opener::open_with_default_app(path);
                                 }
                             }
@@ -1863,6 +1879,24 @@ fn viewer_image_rect(screen: egui::Rect, aspect: f32) -> egui::Rect {
         height = max_width / aspect;
     }
     egui::Rect::from_center_size(screen.center(), egui::vec2(height * aspect, height))
+}
+
+fn square_icon_button(ui: &mut egui::Ui, icon: egui::Image<'static>, side: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        ui.painter().rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let icon_size = icon.size().unwrap_or(egui::Vec2::splat(side));
+        icon.tint(visuals.text_color())
+            .paint_at(ui, egui::Rect::from_center_size(rect.center(), icon_size));
+    }
+    response
 }
 
 fn paint_spinner(ui: &egui::Ui, center: egui::Pos2) {

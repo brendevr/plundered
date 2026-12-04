@@ -10,6 +10,7 @@ mod files;
 mod fonts;
 mod icons;
 mod library;
+mod loading_dots;
 mod net;
 mod normalized;
 mod opener;
