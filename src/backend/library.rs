@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use eframe::egui::Rect;
 
-use crate::normalized::NormalizedImage;
-use crate::sanitize::song_stem;
+use crate::backend::normalized::NormalizedImage;
+use crate::backend::sanitize::song_stem;
 
 pub const NO_PLAYLIST: &str = "No Playlist";
 

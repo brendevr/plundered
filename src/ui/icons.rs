@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 
 use eframe::egui::{self, Color32, Vec2};
 
-const APP_LOGO_SVG: &[u8] = include_bytes!("../assets/icon.svg");
+const APP_LOGO_SVG: &[u8] = include_bytes!("../../assets/icon.svg");
 const SHADOW_SIGMA_FRACTION: f32 = 0.035;
 const SHADOW_PADDING_SIGMAS: f32 = 3.0;
 
@@ -18,10 +18,10 @@ pub enum Icon {
 impl Icon {
     fn svg(self) -> &'static [u8] {
         match self {
-            Icon::Check => include_bytes!("../assets/icons/check.svg"),
-            Icon::Failed => include_bytes!("../assets/icons/failed.svg"),
-            Icon::Play => include_bytes!("../assets/icons/play_arrow.svg"),
-            Icon::Retry => include_bytes!("../assets/icons/refresh.svg"),
+            Icon::Check => include_bytes!("../../assets/icons/check.svg"),
+            Icon::Failed => include_bytes!("../../assets/icons/failed.svg"),
+            Icon::Play => include_bytes!("../../assets/icons/play_arrow.svg"),
+            Icon::Retry => include_bytes!("../../assets/icons/refresh.svg"),
         }
     }
 }

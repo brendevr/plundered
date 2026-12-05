@@ -3,7 +3,7 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
 const CJK_FONT_NAME: &str = "Noto Sans CJK";
-const CJK_FONT: &[u8] = include_bytes!("../assets/fonts/NotoSansCJKsc-Regular.otf");
+const CJK_FONT: &[u8] = include_bytes!("../../assets/fonts/NotoSansCJKsc-Regular.otf");
 
 pub fn definitions() -> FontDefinitions {
     let mut definitions = FontDefinitions::default();

@@ -2,14 +2,11 @@ use eframe::egui::{
     self, Color32, CornerRadius, Sense, Stroke, TextStyle, TextWrapMode, WidgetText, pos2, vec2,
 };
 
-use crate::loading_dots::LOADING_BLUE;
+use crate::ui::theme::{ACCENT_BLUE, ACCENT_BLUE_HOVERED, ACCENT_BLUE_PRESSED};
 
 const CHECK_POINTS: [(f32, f32); 3] = [(0.22, 0.52), (0.42, 0.72), (0.78, 0.30)];
 const CHECK_THICKNESS_FRACTION: f32 = 0.14;
 const BOX_CORNER_FRACTION: f32 = 0.2;
-const CHECKED_FILL: Color32 = LOADING_BLUE;
-const CHECKED_HOVER_FILL: Color32 = Color32::from_rgb(0x55, 0xa0, 0xf2);
-const CHECKED_PRESSED_FILL: Color32 = Color32::from_rgb(0x2f, 0x78, 0xcc);
 const CHECK_COLOR: Color32 = Color32::WHITE;
 
 pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Response {
@@ -44,11 +41,11 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Resp
         let painter = ui.painter();
         if *checked {
             let fill = if response.is_pointer_button_down_on() {
-                CHECKED_PRESSED_FILL
+                ACCENT_BLUE_PRESSED
             } else if response.hovered() {
-                CHECKED_HOVER_FILL
+                ACCENT_BLUE_HOVERED
             } else {
-                CHECKED_FILL
+                ACCENT_BLUE
             };
             painter.rect_filled(box_rect, corner_radius, fill);
             let thickness = box_side * CHECK_THICKNESS_FRACTION;

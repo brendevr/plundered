@@ -6,10 +6,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use eframe::egui::Rect;
 
-use crate::crop;
-use crate::files;
-use crate::normalized::{self, NormalizedImage};
-use crate::process::{self, ProcessSlot};
+use crate::backend::crop;
+use crate::backend::files;
+use crate::backend::normalized::{self, NormalizedImage};
+use crate::backend::process::{self, ProcessSlot};
 
 const FRONT_COVER: u32 = 3;
 const JPEG_MIME: &str = "image/jpeg";

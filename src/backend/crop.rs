@@ -90,21 +90,10 @@ pub fn full(width: u32, height: u32) -> Rect {
     Rect::from_min_max(pos2(0.0, 0.0), pos2(width as f32, height as f32))
 }
 
-pub fn center_square(width: u32, height: u32) -> Rect {
-    let side = width.min(height);
-    let left = (width - side) / 2;
-    let top = (height - side) / 2;
-    Rect::from_min_max(
-        pos2(left as f32, top as f32),
-        pos2((left + side) as f32, (top + side) as f32),
-    )
-}
-
-pub fn initial(width: u32, height: u32, square: bool) -> Rect {
-    if square {
-        center_square(width, height)
-    } else {
-        full(width, height)
+pub fn starting(ratio: Option<f32>, width: u32, height: u32) -> Rect {
+    match ratio {
+        Some(ratio) => largest_centered(ratio, width, height),
+        None => full(width, height),
     }
 }
 

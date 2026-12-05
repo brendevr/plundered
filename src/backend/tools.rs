@@ -5,7 +5,7 @@ use std::sync::mpsc::Sender;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{files, net};
+use crate::backend::{files, net};
 
 pub struct PinnedAsset {
     pub name: &'static str,

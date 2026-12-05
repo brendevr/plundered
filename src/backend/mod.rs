@@ -1,0 +1,17 @@
+#[cfg(target_os = "linux")]
+pub mod color_scheme;
+pub mod cover;
+pub mod crop;
+pub mod files;
+pub mod library;
+pub mod lines;
+pub mod net;
+pub mod normalized;
+pub mod opener;
+pub mod process;
+pub mod sanitize;
+pub mod settings;
+pub mod thumbnail_sources;
+pub mod tools;
+pub mod urlclean;
+pub mod ytdlp;

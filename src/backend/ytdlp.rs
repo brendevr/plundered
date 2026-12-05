@@ -6,12 +6,12 @@ use std::sync::mpsc::Sender;
 use eframe::egui::Rect;
 use serde_json::Value;
 
-use crate::console::LineSplitter;
-use crate::cover;
-use crate::library::{Entry, NO_PLAYLIST, SongInfo};
-use crate::process::{self, ProcessSlot, TrackedChild};
-use crate::thumbnails::{CoverSource, ranked_thumbnail_urls};
-use crate::tools::{LogKind, ToolPaths};
+use crate::backend::cover;
+use crate::backend::library::{Entry, NO_PLAYLIST, SongInfo};
+use crate::backend::lines::LineSplitter;
+use crate::backend::process::{self, ProcessSlot, TrackedChild};
+use crate::backend::thumbnail_sources::{CoverSource, ranked_thumbnail_urls};
+use crate::backend::tools::{LogKind, ToolPaths};
 
 fn base_command(tools: &ToolPaths) -> Command {
     let mut command = process::command(&tools.yt_dlp);

@@ -48,7 +48,7 @@ pub struct Settings {
 }
 
 fn settings_path() -> PathBuf {
-    crate::tools::data_directory().join("settings.json")
+    crate::backend::tools::data_directory().join("settings.json")
 }
 
 fn default_folder() -> PathBuf {
@@ -91,6 +91,6 @@ impl Settings {
             "download_folder": self.download_folder.to_string_lossy(),
             "color_scheme": self.color_scheme.key(),
         });
-        crate::files::write(&path, value.to_string().as_bytes())
+        crate::backend::files::write(&path, value.to_string().as_bytes())
     }
 }

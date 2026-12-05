@@ -7,8 +7,6 @@ const LOOP_SECONDS: f64 = 1.6;
 const DOT_DELAY_SECONDS: f64 = 0.09;
 const DOT_RADIUS_FRACTION: f32 = 0.11;
 
-pub const LOADING_BLUE: Color32 = Color32::from_rgb(0x3b, 0x8e, 0xea);
-
 fn eased(progress: f32) -> f32 {
     let progress = progress.clamp(0.0, 1.0);
     if progress < 0.5 {
